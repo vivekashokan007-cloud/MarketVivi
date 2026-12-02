@@ -5629,6 +5629,33 @@ const M0_LABELS = {
     BACKLOG_AT_CAPACITY: 'Full-day research — archive backlog at capacity; capture paused',
 };
 
+/**
+ * Snapshot contract (native ResearchStatusCache, post-b549). The native getter returns a precomputed snapshot, so the card must
+ * say what it knows: `snapshot.state` is FRESH / STALE (last known data, older or changed since) / INITIALIZING / ERROR, and a
+ * missing or over-15-minute snapshot is a PLACEHOLDER (label INITIALIZING | ERROR | STALE, no counts, no enabled flag).
+ * Payloads from an older APK have no `snapshot` object: they were computed synchronously and are authoritative.
+ */
+const M0_PLACEHOLDER_LABELS = ['INITIALIZING', 'ERROR', 'STALE'];
+/** 'PLACEHOLDER' = no usable data, 'STALE' = last known data, 'CURRENT' = fresh (or an older APK's synchronous payload). */
+function m0StatusMode(st) {
+    if (!st || !st.available) return 'UNAVAILABLE';
+    if (M0_PLACEHOLDER_LABELS.includes(st.label) && !Array.isArray(st.sessions)) return 'PLACEHOLDER';
+    if (st.snapshot && typeof st.snapshot === 'object' && st.snapshot.state && st.snapshot.state !== 'FRESH') return 'STALE';
+    return 'CURRENT';
+}
+/** The collector's enabled state is authoritative only as a boolean in a current payload (fresh snapshot or older-APK payload). */
+function m0EnabledAuthoritative(o) {
+    return !!o && typeof o === 'object' && typeof o.enabled === 'boolean' && !M0_PLACEHOLDER_LABELS.includes(o.label)
+        && !(o.snapshot && typeof o.snapshot === 'object' && o.snapshot.state && o.snapshot.state !== 'FRESH');
+}
+function m0AgeText(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return 'unknown age';
+    const s = Math.round(ms / 1000);
+    return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago`;
+}
+/** A measured number, or an explicit dash. Never a defaulted zero for something native did not report. */
+const m0Num = (v) => (typeof v === 'number' && Number.isFinite(v)) ? String(v) : '—';
+
 /** Pure view: the "collecting" wording appears ONLY for label COLLECTING from the native collector. */
 function m0ResearchView(st) {
     const e = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -5637,29 +5664,65 @@ function m0ResearchView(st) {
             : st?.reason === 'NO_NATIVE_BRIDGE' ? 'not running inside the Market Radar app' : 'collector status unreadable';
         return `<div class="card m0-research" style="border:1px dashed #64748b;padding:10px;margin-bottom:10px"><div style="font-size:11px;font-weight:700;color:#94a3b8">Full-day research — status unknown</div><div style="font-size:11px;color:var(--text-muted)">${e(why)}</div></div>`;
     }
-    const title = M0_LABELS[st.label] || 'Full-day research — status unknown';
+    const mode = m0StatusMode(st);
+    const snap = st.snapshot && typeof st.snapshot === 'object' ? st.snapshot : null;
+    const exportButton = `<button onclick="m0ExportResearch()" style="margin-left:6px;padding:4px 12px;font-size:12px;border:1px solid #94a3b8;background:transparent;color:#94a3b8;border-radius:6px">Export research evidence (read-only)</button>`;
+    const claims = `<div style="font-size:11px;color:var(--text-muted);margin-top:4px">Collection only — no winner, profitability, validated EV, multiday maturity or trained-model claim. EV v1.2 Observe is a separate label, not an execution mode.</div>`;
+    if (mode === 'PLACEHOLDER') {
+        // No usable data: say so. No counts, no zeros, no capacity, no collector switch (its state is not known).
+        const age = snap && typeof snap.age_ms === 'number' ? ` (last snapshot ${m0AgeText(snap.age_ms)})` : '';
+        const err = st.error || (snap && snap.error);
+        const title = st.label === 'INITIALIZING' ? 'Full-day research — status initializing (no snapshot yet)'
+            : st.label === 'ERROR' ? `Full-day research — status unavailable${err ? ' (' + e(err) + ')' : ''}`
+            : `Full-day research — status stale (snapshot too old to show counts)${age}`;
+        return `<div class="card m0-research" style="border:1px dashed #f59e0b;padding:10px;margin-bottom:10px">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#f59e0b">${title}</div>
+        <div style="font-size:11px;color:var(--text-muted)">Counts and the collector on/off state are unknown right now; the card re-reads automatically. Nothing is being turned on or off from here until it is known.</div>
+        ${claims}
+        <div style="margin-top:6px">${exportButton.replace('margin-left:6px;', '')}</div>
+        ${m0ToggleReadbackView(e)}
+        ${m0ExportResultView(e)}
+    </div>`;
+    }
+    const stale = mode === 'STALE';
+    const baseTitle = M0_LABELS[st.label] || 'Full-day research — status unknown';
+    const title = stale ? `${baseTitle} — last known, ${m0AgeText(snap.age_ms)}` : baseTitle;
     const rows = [];
     for (const s of (Array.isArray(st.sessions) ? st.sessions : [])) {
         for (const ix of ['BNF']) {
             const c = s && s[ix];
             if (!c) continue;
             if (c.available === false) { rows.push(`<tr><td>${e(s.session_date)}</td><td>${ix}</td><td colspan="7">coverage unknown (${e(c.reason)})</td></tr>`); continue; }
-            rows.push(`<tr><td>${e(s.session_date)}</td><td>${ix}</td><td>${e(c.expected)}</td><td>${e(c.pending)}</td><td>${e(c.captured)}</td><td>${e(c.late)}</td><td>${e(c.partial)}</td><td>${e(c.missing)}</td><td>${e(c.chain_durable_acked)} / ${e(c.chain_local_or_failed)}</td></tr>`);
+            rows.push(`<tr><td>${e(s.session_date)}</td><td>${ix}</td><td>${e(m0Num(c.expected))}</td><td>${e(m0Num(c.pending))}</td><td>${e(m0Num(c.captured))}</td><td>${e(m0Num(c.late))}</td><td>${e(m0Num(c.partial))}</td><td>${e(m0Num(c.missing))}</td><td>${e(m0Num(c.chain_durable_acked))} / ${e(m0Num(c.chain_local_or_failed))}</td></tr>`);
         }
     }
-    const ev = st.envelopes_today || {};
-    const pr = st.protection || {};
+    const evObj = st.envelopes_today && typeof st.envelopes_today === 'object' ? st.envelopes_today : null;
+    const prObj = st.protection && typeof st.protection === 'object' ? st.protection : null;
     const fails = st.failures && typeof st.failures === 'object' ? Object.entries(st.failures).map(([k, v]) => `${k}:${v}`).join(', ') : '';
-    return `<div class="card m0-research" style="border:1px dashed #38bdf8;padding:10px;margin-bottom:10px">
-        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#38bdf8">${e(title)}</div>
+    const envLine = evObj
+        ? `Forecast envelopes today: valid ${e(m0Num(evObj.VALID))} · neutral ${e(m0Num(evObj.NEUTRAL))} · missing ${e(m0Num(evObj.MISSING))} · malformed ${e(m0Num(evObj.MALFORMED))} · unavailable ${e(m0Num(evObj.FORECAST_UNAVAILABLE))} (stored on device only: ${e(st.envelopes_upload || 'LOCAL_ONLY')})`
+        : 'Forecast envelopes today: unknown (not reported)';
+    const intLine = prObj
+        ? `Integrity: ${e(prObj.integrity || 'unknown')} · staged ${e(m0Num(prObj.STAGED))} · lag exceeded ${e(m0Num(prObj.LAG_EXCEEDED))} · capacity rejected ${e(m0Num(prObj.CAPACITY_REJECTED))} · conflicts ${e(m0Num(st.conflicts_total))}${fails ? ' · collector errors ' + e(fails) : ''}`
+        : 'Integrity: unknown (not reported)';
+    const staleNote = stale
+        ? `<div style="font-size:11px;color:#f59e0b">Last known values from ${e(m0AgeText(snap.age_ms))}${snap.dirty ? ' (the collector has changed since)' : ''}${snap.error ? ' · last refresh failed: ' + e(snap.error) : ''}; refreshing. These are not current counts.</div>`
+        : '';
+    // The collector switch is offered only when its state is authoritative (a boolean in a current payload).
+    const authoritative = m0EnabledAuthoritative(st);
+    const toggle = authoritative
+        ? `<button onclick="m0SetResearchEnabled(${st.enabled ? 'false' : 'true'})" style="padding:4px 12px;font-size:12px;border:1px solid #38bdf8;background:transparent;color:#38bdf8;border-radius:6px">${st.enabled ? 'Turn collector off' : 'Turn collector on'}</button>${exportButton}`
+        : `<span style="font-size:11px;color:var(--text-muted)">Collector switch hidden until the on/off state is current.</span>${exportButton}`;
+    return `<div class="card m0-research" style="border:1px dashed ${stale ? '#f59e0b' : '#38bdf8'};padding:10px;margin-bottom:10px">
+        <div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:${stale ? '#f59e0b' : '#38bdf8'}">${e(title)}</div>
         <div style="font-size:11px;color:var(--text-muted)">Collection start: ${e(st.collection_start || 'not started')} · calendar ${e(st.calendar_version || '?')}</div>
+        ${staleNote}
         <table style="font-size:11px;width:100%"><tr><th>Session</th><th>Idx</th><th>Exp</th><th>Pend</th><th>Capt</th><th>Late</th><th>Part</th><th>Miss</th><th>Durable / local</th></tr>${rows.join('')}</table>
-        <div style="font-size:11px">Forecast envelopes today: valid ${e(ev.VALID ?? 0)} · neutral ${e(ev.NEUTRAL ?? 0)} · missing ${e(ev.MISSING ?? 0)} · malformed ${e(ev.MALFORMED ?? 0)} · unavailable ${e(ev.FORECAST_UNAVAILABLE ?? 0)} (stored on device only: ${e(st.envelopes_upload || 'LOCAL_ONLY')})</div>
-        <div style="font-size:11px">Integrity: ${e(pr.integrity || 'unknown')} · staged ${e(pr.STAGED ?? 0)} · lag exceeded ${e(pr.LAG_EXCEEDED ?? 0)} · capacity rejected ${e(pr.CAPACITY_REJECTED ?? 0)} · conflicts ${e(st.conflicts_total ?? 0)}${fails ? ' · collector errors ' + e(fails) : ''}</div>
+        <div style="font-size:11px">${envLine}</div>
+        <div style="font-size:11px">${intLine}</div>
         ${m0CapacityView(st.capacity, e)}
-        <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Collection only — no winner, profitability, validated EV, multiday maturity or trained-model claim. EV v1.2 Observe is a separate label, not an execution mode.</div>
-        <div style="margin-top:6px"><button onclick="m0SetResearchEnabled(${st.enabled ? 'false' : 'true'})" style="padding:4px 12px;font-size:12px;border:1px solid #38bdf8;background:transparent;color:#38bdf8;border-radius:6px">${st.enabled ? 'Turn collector off' : 'Turn collector on'}</button>
-        <button onclick="m0ExportResearch()" style="margin-left:6px;padding:4px 12px;font-size:12px;border:1px solid #94a3b8;background:transparent;color:#94a3b8;border-radius:6px">Export research evidence (read-only)</button></div>
+        ${claims}
+        <div style="margin-top:6px">${toggle}</div>
         ${m0ToggleReadbackView(e)}
         <div style="font-size:11px;color:var(--text-muted)">${e(st.toggle_semantics || 'Turning the collector off stops new research attempts only; market polling, position monitoring and evening evaluation are not affected.')}</div>
         ${m0ExportResultView(e)}
@@ -5711,6 +5774,9 @@ function m0ToggleReadbackView(e) {
     if (!m0LastToggle) return '';
     const t = m0LastToggle;
     const said = (v) => v === true ? 'on' : v === false ? 'off' : 'unknown';
+    if (typeof t.readback !== 'boolean') {
+        return `<div class="m0-toggle-readback" style="font-size:11px;color:#f59e0b">Requested ${said(t.requested)} · app readback unavailable — not confirmed; check the collector state</div>`;
+    }
     const ok = t.readback === t.requested;
     return `<div class="m0-toggle-readback" style="font-size:11px;color:${ok ? 'var(--text-muted)' : '#f59e0b'}">Requested ${said(t.requested)} · app reads back ${said(t.readback)}${ok ? '' : ' — NOT applied; check the collector state'}</div>`;
 }
@@ -5744,10 +5810,28 @@ function m0OnResearchExportResult(json) {
 }
 if (typeof window !== 'undefined') window.m0OnResearchExportResult = m0OnResearchExportResult;
 
-function renderResearchCollector() {
+// Re-read bounded times while the native snapshot is not current (it refreshes in the background within seconds), so the card does
+// not stay on "initializing"/"last known" until the next full render. One pending timer; reset by every external render.
+let m0StatusTimer = null;
+let m0StatusRetries = 0;
+const M0_STATUS_RETRY_MS = [2000, 4000, 8000, 15000, 30000, 60000];
+function m0ScheduleStatusRefresh(st, fromTimer) {
+    if (typeof setTimeout !== 'function') return;
+    if (m0StatusTimer !== null && typeof clearTimeout === 'function') { clearTimeout(m0StatusTimer); }
+    m0StatusTimer = null;
+    if (!fromTimer) m0StatusRetries = 0;
+    if (!st || !st.available || m0StatusMode(st) === 'CURRENT') { m0StatusRetries = 0; return; }
+    if (m0StatusRetries >= M0_STATUS_RETRY_MS.length) return;
+    const delay = M0_STATUS_RETRY_MS[m0StatusRetries++];
+    m0StatusTimer = setTimeout(() => { m0StatusTimer = null; renderResearchCollector(true); }, delay);
+}
+
+function renderResearchCollector(fromTimer) {
     const el = document.getElementById('research-m0');
     if (!el) return;
-    el.innerHTML = m0ResearchView(m0ResearchStatus());
+    const st = m0ResearchStatus();
+    el.innerHTML = m0ResearchView(st);
+    m0ScheduleStatusRefresh(st, fromTimer === true);
 }
 
 function m0SetResearchEnabled(on) {
@@ -5755,12 +5839,13 @@ function m0SetResearchEnabled(on) {
     try {
         if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.setResearchCollectorEnabled === 'function') {
             const r = JSON.parse(NativeBridge.setResearchCollectorEnabled(!!on) || 'null');
-            readback = r && typeof r.enabled === 'boolean' ? r.enabled : undefined;
+            // only an authoritative acknowledgement confirms the state; an error or non-fresh payload confirms nothing
+            readback = m0EnabledAuthoritative(r) ? r.enabled : undefined;
         }
     } catch (_) { /* status below reports the real state */ }
     // the card is re-read from native; the readback shown is the app's actual state, not the request
     const st = m0ResearchStatus();
-    if (readback === undefined && st.available && typeof st.enabled === 'boolean') readback = st.enabled;
+    if (readback === undefined && st.available && m0EnabledAuthoritative(st)) readback = st.enabled;
     m0LastToggle = { requested: !!on, readback };
     renderResearchCollector();
 }
