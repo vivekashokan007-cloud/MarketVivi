@@ -401,6 +401,23 @@ function latestPollData(snapshot = null) {
     return normalizeLatestPoll(readNativeJson('getLatestPoll', {}));
 }
 
+/**
+ * Post-b549 render-path states (native OpenTradesBootstrap / PremiumHistoryCache). Both are pure so a test can render them.
+ * Premium history is a debug count: UNKNOWN or an older APK without the state read is "unknown", never 0; 0 is shown only when
+ * the server answered with an empty list (state FRESH, count 0).
+ */
+function premiumHistoryDaysLabel(state) {
+    if (!state || typeof state !== 'object' || state.state === 'UNKNOWN' || typeof state.count !== 'number' || !Number.isFinite(state.count)) return 'unknown';
+    return state.state === 'STALE' ? `${state.count} (stale)` : String(state.count);
+}
+/** What an EMPTY open-positions list means: authoritative (local state, cloud answered empty, or an older APK) vs still unknown. */
+function openPositionsEmptyHtml(state) {
+    const st = state && typeof state === 'object' ? state.state : null;
+    if (st === 'PENDING') return '<div class="empty-state">Open positions: unknown — checking the cloud (nothing stored on this device yet)</div>';
+    if (st === 'FAILED') return '<div class="empty-state">Open positions: unknown — the cloud check failed; nothing is stored on this device</div>';
+    return '<div class="empty-state">No open positions</div>';
+}
+
 function pullRenderSnapshot() {
     const serviceStatus = readNativeJson('getServiceStatus', {});
     const pollHistoryRaw = readNativeJson('getPollHistory', []);
@@ -436,11 +453,14 @@ function pullRenderSnapshot() {
         stage2aGuardMode: readNativeValue('getStage2AGuardMode', ''),
         bnfBreadth: readNativeJson('getBnfBreadth', {}),
         nf50Breadth: {}, // retired
-        premiumHistory7: readNativeJson('getPremiumHistory', [], 7),
+        // Post-b549: no network wait in the render path. The premium history is only a debug-card count, so the render reads its
+        // cached STATE (never the rows, never a Supabase select on the bridge thread); open trades come local-first with a state
+        // that says whether an empty list is authoritative.
+        premiumHistoryState: readNativeJson('getPremiumHistoryState', null),
+        openTradesState: readNativeJson('getOpenTradesState', null),
         crashReport: readNativeJson('getLastCrashReport', {})
     };
     if (!Array.isArray(snapshot.openTrades)) snapshot.openTrades = [];
-    if (!Array.isArray(snapshot.premiumHistory7)) snapshot.premiumHistory7 = [];
     return snapshot;
 }
 
@@ -7677,7 +7697,7 @@ function renderDebug(snapshot = null) {
             candidates: (bd.generated_candidates || []).length,
             watchlist: (bd.watchlist || []).length,
             openTrades: (Array.isArray(snap?.openTrades) ? snap.openTrades : readNativeJson('getOpenTrades', [])).length,
-            premiumHistoryDays: (Array.isArray(snap?.premiumHistory7) ? snap.premiumHistory7 : readNativeJson('getPremiumHistory', [], 7)).length,
+            premiumHistoryDays: premiumHistoryDaysLabel(snap?.premiumHistoryState !== undefined ? snap.premiumHistoryState : readNativeJson('getPremiumHistoryState', null)),
             ivPercentile: baseline.ivPercentile,
             isWatching: !!(snap?.serviceStatus || readNativeJson('getServiceStatus', {})).running,
             pollCount: STATE.pollCount
@@ -9278,7 +9298,7 @@ function renderPosition(snapshot = null) {
     const trackedPositionIds = Object.keys(trackedPositions);
 
     if (realTrades.length === 0 && paperTrades.length === 0) {
-        html += '<div class="empty-state">No open positions</div>';
+        html += openPositionsEmptyHtml(snap?.openTradesState !== undefined ? snap.openTradesState : readNativeJson('getOpenTradesState', null));
     }
 
     if (realTrades.length > 0 || paperTrades.length > 0) {
