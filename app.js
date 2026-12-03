@@ -1247,6 +1247,11 @@ function jsArg(value) {
     return JSON.stringify(String(value ?? ''));
 }
 
+/**
+ * LEGACY whole-list publish. Used ONLY as the fallback of an explicit entry/close when the installed native build has no
+ * ID-scoped open-trade commands (an older APK). It is never called from boot or resume: the PWA does not publish its copy of
+ * the open list as an edit (Codex R3-lite).
+ */
 function syncToNative() {
     if (typeof NativeBridge === 'undefined' || typeof NativeBridge.setOpenTrades !== 'function') return;
     try {
@@ -1257,11 +1262,122 @@ function syncToNative() {
     }
 }
 
-function addOpenTradeToState(trade) {
+// ═══ Open-trade command protocol (b550, Codex R3-lite) ═══
+// Native owns the open list. The PWA sends ID-scoped commands: entry (openTradeUpsert), allowed rollback of a removal
+// (openTradeRestore: not-recorded manual close, recovered acceptance) and intentional close (openTradeRemove). Every command is
+// acknowledged {ok, outcome, id, detail}. Boot and resume ADOPT the native list (adoptNativeOpenTrades) and never write it back.
+const OPEN_TRADE_FINAL_REFUSALS = new Set(['REFUSED_CLOSED', 'REFUSED_DURABLE_CLOSE', 'REJECTED_INVALID']);
+const OPEN_TRADE_RETRY_LIMIT = 20;
+
+function openTradeCommandsAvailable() {
+    return typeof NativeBridge !== 'undefined' && !!NativeBridge
+        && typeof NativeBridge.openTradeUpsert === 'function'
+        && typeof NativeBridge.openTradeRestore === 'function'
+        && typeof NativeBridge.openTradeRemove === 'function';
+}
+
+/** One command; never throws. Returns the native ack, or {ok:false, outcome:'COMMANDS_UNAVAILABLE', legacy:true}. */
+function sendOpenTradeCommand(kind, arg) {
+    if (!openTradeCommandsAvailable()) return { ok: false, outcome: 'COMMANDS_UNAVAILABLE', legacy: true };
+    try {
+        const raw = kind === 'remove' ? NativeBridge.openTradeRemove(String(arg ?? ''))
+            : kind === 'restore' ? NativeBridge.openTradeRestore(JSON.stringify(arg))
+            : NativeBridge.openTradeUpsert(JSON.stringify(arg));
+        const ack = safeParseNB(raw, null);
+        if (ack && typeof ack === 'object' && typeof ack.ok === 'boolean') return ack;
+        return { ok: false, outcome: 'BAD_ACK' };
+    } catch (e) {
+        return { ok: false, outcome: 'BRIDGE_ERROR', detail: String(e?.message || e) };
+    }
+}
+
+function pendingNativeOpenCommands() {
+    if (!STATE.nativeOpenPending || typeof STATE.nativeOpenPending !== 'object') STATE.nativeOpenPending = {};
+    return STATE.nativeOpenPending;
+}
+
+/**
+ * Send a command and keep the outcome honest: an acknowledged command clears any pending retry; a final refusal (the id was
+ * closed locally / invalid) is never retried; anything else (failed commit, busy, bridge error) stays pending, is retried on the
+ * next poll/resume, and is shown once, so a close or entry that native did not persist is never silently treated as done.
+ */
+function publishOpenTradeCommand(kind, arg) {
+    const id = String(kind === 'remove' ? (arg ?? '') : (arg?.id ?? ''));
+    const ack = sendOpenTradeCommand(kind, arg);
+    if (ack.legacy) {
+        syncToNative();   // an older native build: the previous whole-list behaviour, for this explicit entry/close only
+        return { ok: true, outcome: 'LEGACY_SYNC', legacy: true, id };
+    }
+    const pend = pendingNativeOpenCommands();
+    if (ack.ok || OPEN_TRADE_FINAL_REFUSALS.has(ack.outcome)) {
+        delete pend[id];
+        if (!ack.ok) console.warn(`[openTrade] ${kind} ${id} refused by native: ${ack.outcome}`);
+        return ack;
+    }
+    const prev = pend[id];
+    pend[id] = { kind, id, trade: kind === 'remove' ? null : arg, attempts: (prev?.attempts || 0) + 1, outcome: ack.outcome };
+    if (!prev || prev.kind !== kind) {
+        try {
+            addNotificationLog(kind === 'remove' ? 'Close not saved on this device yet' : 'Entry not saved on this device yet',
+                `${id}: the app could not store this ${kind === 'remove' ? 'close' : 'position'} natively (${ack.outcome}). Retrying; check the Positions tab.`, 'urgent');
+        } catch (_) { /* the log is best effort */ }
+    }
+    console.warn(`[openTrade] ${kind} ${id} not acknowledged by native (${ack.outcome}); will retry`);
+    return ack;
+}
+
+/** Re-send commands native did not acknowledge (called on poll and resume). Bounded per id. */
+function retryPendingNativeOpenCommands() {
+    const pend = STATE.nativeOpenPending;
+    if (!pend || typeof pend !== 'object') return 0;
+    let sent = 0;
+    for (const id of Object.keys(pend)) {
+        const p = pend[id];
+        if (!p || p.attempts >= OPEN_TRADE_RETRY_LIMIT) continue;
+        sent++;
+        publishOpenTradeCommand(p.kind, p.kind === 'remove' ? id : p.trade);
+    }
+    return sent;
+}
+
+/**
+ * Boot/resume: take the native positions into STATE (native fields win, JS-only fields such as the in-memory journey are kept,
+ * the best gross peak/trough is kept). NEVER writes. An empty native list with a PENDING/FAILED cloud check is UNKNOWN, not "no
+ * positions", so it never drops what the screen already shows. Rows whose entry command is still pending are kept.
+ */
+function adoptNativeOpenTrades(reason) {
+    if (typeof NativeBridge === 'undefined' || typeof NativeBridge.getOpenTrades !== 'function') return { adopted: false, reason: 'NO_BRIDGE' };
+    const native = safeParseNB(NativeBridge.getOpenTrades(), null);
+    if (!Array.isArray(native)) return { adopted: false, reason: 'UNREADABLE' };
+    const nst = readNativeJson('getOpenTradesState', null);
+    const authoritativeEmpty = !!nst && (nst.state === 'LOCAL' || nst.state === 'APPLIED' || nst.state === 'CLOUD_EMPTY');
+    const current = Array.isArray(STATE.openTrades) ? STATE.openTrades : [];
+    if (!native.length && current.length && !authoritativeEmpty) return { adopted: false, reason: 'NATIVE_EMPTY_UNKNOWN' };
+    const pend = STATE.nativeOpenPending || {};
+    const byId = new Map(current.map(t => [String(t?.id ?? ''), t]));
+    const next = native.map(nt => {
+        const old = byId.get(String(nt?.id ?? ''));
+        return old ? { ...old, ...nt, peak_pnl: mergeGrossPeak(old.peak_pnl, nt.peak_pnl), trough_pnl: mergeGrossTrough(old.trough_pnl, nt.trough_pnl) } : nt;
+    });
+    const nativeIds = new Set(next.map(t => String(t?.id ?? '')));
+    for (const t of current) {
+        const id = String(t?.id ?? '');
+        if (!nativeIds.has(id) && pend[id] && pend[id].kind !== 'remove') next.push(t);   // entered, native has not acknowledged it yet
+    }
+    STATE.openTrades = next;
+    return { adopted: true, reason: reason || 'adopt', count: next.length };
+}
+
+function addOpenTradeToState(trade, opts) {
     const tradeId = String(trade?.id ?? '');
     const openTrades = currentOpenTrades().filter(t => String(t.id) !== tradeId);
-    STATE.openTrades = tradeId ? [...openTrades, trade] : [...openTrades, trade];
-    syncToNative();
+    STATE.openTrades = [...openTrades, trade];
+    const ack = publishOpenTradeCommand(opts && opts.restore ? 'restore' : 'upsert', trade);
+    if (!ack.ok && (ack.outcome === 'REFUSED_CLOSED' || ack.outcome === 'REFUSED_DURABLE_CLOSE')) {
+        // native closed this id locally: never show or keep it as an open position
+        STATE.openTrades = (Array.isArray(STATE.openTrades) ? STATE.openTrades : []).filter(t => String(t.id) !== tradeId);
+    }
+    return ack;
 }
 
 function removeOpenTradeFromState(tradeId) {
@@ -1271,7 +1387,7 @@ function removeOpenTradeFromState(tradeId) {
     const source = nativeTrades.length ? nativeTrades : stateTrades;
     STATE.openTrades = source.filter(t => String(t.id) !== id);
     if (STATE.renderedOpenTradesById && id) delete STATE.renderedOpenTradesById[id];
-    syncToNative();
+    if (id) publishOpenTradeCommand('remove', id);   // the only operation that records a close decision natively
     return STATE.openTrades.length;
 }
 
@@ -3379,6 +3495,9 @@ window.syncFromNative = function(dataJson) {
             const vixEl = document.querySelector('.spot-vix, [data-spot="vix"]');
         }
 
+        // Commands native has not acknowledged (a failed commit, a busy ledger) are re-sent on every poll tick, bounded per id
+        try { retryPendingNativeOpenCommands(); } catch (_) { /* never breaks the render */ }
+
         // Phase 4: Updated trade P&L from Kotlin
         if (data.openTrades && Array.isArray(data.openTrades)) {
             const openTrades = currentOpenTrades();
@@ -5273,8 +5392,8 @@ async function closeTrade(tradeId, exitReason) {
                 return;
             }
             if (arb.state === 'NOT_RECORDED') {
-                // nothing durable was written: the position stays open under Rule B (restored immediately)
-                ev12InstallOpen(trade);
+                // nothing durable was written: the position stays open under Rule B (restored immediately: an allowed rollback)
+                ev12InstallOpen(trade, { restore: true });
                 addNotificationLog('Experiment close not recorded', `${trade.id}: manual close could not be saved (${arb.reason}); Rule B keeps the position. Try again.`, 'urgent');
                 applyRuleBFills();
                 renderAll();
@@ -6036,11 +6155,13 @@ function ev12NativeOpenIds() {
 }
 
 /** Codex C3: install into STATE + native open_trades and verify the native list (PositionTickService source). */
-function ev12InstallOpen(trade) {
+function ev12InstallOpen(trade, opts) {
     const id = String(trade.id);
     const have = ev12NativeOpenIds();
     if (findOpenTradeById(id) && (!have || have.has(id))) return true;
-    try { addOpenTradeToState(trade); } catch (e) { console.warn('[EV12] open install failed:', e?.message || e); return false; }
+    // opts.restore: an allowed rollback of a removal (not-recorded manual close, recovered acceptance); native refuses it when the
+    // id has a durable close. A new acceptance is a plain entry.
+    try { addOpenTradeToState(trade, opts); } catch (e) { console.warn('[EV12] open install failed:', e?.message || e); return false; }
     const after = ev12NativeOpenIds();
     return after ? after.has(id) : !!findOpenTradeById(id);
 }
@@ -6073,7 +6194,7 @@ async function ev12RecoverAcceptances(skipIds) {
             }
             const trade = ev12TradeFromAcceptance(null, acc);
             trade.id = row.id;
-            out.push(ev12InstallOpen(trade) ? { ok: true, reason: 'REINSTALLED', trade } : { ok: false, reason: 'NATIVE_OPEN_INSTALL_UNCONFIRMED' });
+            out.push(ev12InstallOpen(trade, { restore: true }) ? { ok: true, reason: 'REINSTALLED', trade } : { ok: false, reason: 'NATIVE_OPEN_INSTALL_UNCONFIRMED' });
         } catch (e) { out.push({ ok: false, reason: e?.message || 'error' }); }
     }
     return out;
@@ -10732,11 +10853,14 @@ function restoreGlobalContext(cloudConfig) {
 
 async function loadOpenTrade() {
     let trades = [];
+    let source = 'none';
     try {
         if (typeof DB !== 'undefined' && DB.getOpenTrades) {
             trades = await DB.getOpenTrades();
+            source = 'db';
         } else if (typeof NativeBridge !== 'undefined' && NativeBridge.getOpenTrades) {
             trades = JSON.parse(NativeBridge.getOpenTrades() || '[]');
+            source = 'native';
         }
     } catch (e) {
         console.warn('[boot] loadOpenTrade skipped:', e.message);
@@ -10757,7 +10881,10 @@ async function loadOpenTrade() {
         }
         return t;
     });
-    syncToNative();
+    // Codex R3-lite: a boot-time READ of the native list is not an edit, so it is never published back (the old whole-list write
+    // here could delete a position recovered natively after this read and leave a close marker behind). Rows from another source
+    // are offered as explicit entries; native refuses any id it closed.
+    if (source === 'db') STATE.openTrades.forEach(t => publishOpenTradeCommand('upsert', t));
 }
 
 function requestNotificationPermission() {
@@ -11905,8 +12032,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                         }
                     }
                 }
-                // Re-sync context back to Kotlin
-                syncToNative();
+                // Codex R3-lite: resume ADOPTS the native positions; it never publishes this page's older copy back as an edit.
+                // Commands native did not acknowledge are re-sent first, so the adoption below reads the resulting native truth.
+                retryPendingNativeOpenCommands();
+                adoptNativeOpenTrades('resume');
                 // b118: Re-restore global direction on resume — STATE resets on background kill
                 try {
                     const freshConfig = await DB.getConfig('global_direction');
