@@ -31,6 +31,7 @@ test('LogViewer caps rendered DOM entries at 120 and clears DOM on unmount while
     tag: 'TestTag',
     msg: `message ${i}`
   }));
+  const requests = [];
   const ctx = {
     window: {},
     document: {
@@ -44,7 +45,7 @@ test('LogViewer caps rendered DOM entries at 120 and clears DOM on unmount while
       addEventListener: () => {}
     },
     NativeBridge: {
-      getLogBuffer: () => JSON.stringify(allEntries),
+      getLogBuffer: (arg) => { requests.push(arg); return JSON.stringify(allEntries); },
       getLogCaptureMode: () => 'LOGCAT'
     },
     setTimeout, clearTimeout, setInterval, clearInterval, Date, JSON, String, Math
@@ -57,7 +58,10 @@ test('LogViewer caps rendered DOM entries at 120 and clears DOM on unmount while
   const renderedCount = (elements.get('lvList').innerHTML.match(/class="lv-entry /g) || []).length;
   assert.equal(renderedCount, 120);
   assert.match(elements.get('lvList').innerHTML, /480 older entries hidden/);
+  ctx.LogViewer.refresh();
+  assert.equal(JSON.parse(requests.at(-1)).limit, 120);
   const snapshot = ctx.LogViewer.buildExportSnapshot();
+  assert.equal(requests.at(-1), null);
   assert.equal(snapshot.entries.length, 600);
 
   ctx.LogViewer.unmount();
