@@ -292,7 +292,8 @@
     unmount() {
       this.stopLive();
       this.state.mounted = false;
-      // events stay bound — re-init is cheap
+      const list = document.getElementById('lvList');
+      if (list) list.innerHTML = '<div class="lv-empty">Open Logs tab to load entries.</div>';
     },
 
     showPwaFallback() {
@@ -370,8 +371,8 @@
         return;
       }
 
-      // Cap render at 500 entries for perf — full set still available via Share
-      const capped = entries.slice(0, 500);
+      // Cap DOM render at 120 entries for WebView perf — full set still available via Share/Export
+      const capped = entries.slice(0, 120);
       const overflow = entries.length - capped.length;
       let html = capped.map((e) => this.renderEntry(e)).join('');
       if (overflow > 0) {
@@ -428,7 +429,12 @@
 
     startLive() {
       if (this.state.liveInterval) clearInterval(this.state.liveInterval);
-      this.state.liveInterval = setInterval(() => this.refresh(), 2000);
+      this.state.liveInterval = setInterval(() => {
+        if (document.hidden || !this.state.mounted) return;
+        const pane = document.getElementById('tab-logs');
+        if (pane && !pane.classList.contains('active')) return;
+        this.refresh();
+      }, 2000);
     },
 
     stopLive() {
