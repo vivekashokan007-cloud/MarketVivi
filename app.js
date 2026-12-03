@@ -2195,7 +2195,14 @@ function readMLDisplaySnapshot(key, limit, fallback) {
             }
         }, 3000);
     }
-    return STATE.mlDisplayData[key] ?? fallback;
+    const fields = {
+        model:'mlModelStatus', decisions:'mlDecisions', outcomes:'mlEvaluationOutcomes',
+        lanes:'mlEvaluationLaneSummary', teacher:'mlTeacherResearchReport',
+        snapshots:'mlBrainSnapshots', proposals:'approvedBranchProposals'
+    };
+    const data = STATE.mlDisplayData[key] ?? fallback;
+    STATE[fields[key]] = data;
+    return data;
 }
 
 function getMLModelStatusCached(force = false) {

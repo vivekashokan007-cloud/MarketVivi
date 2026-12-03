@@ -82,3 +82,21 @@ test('unchanged display revisions neither reload history payloads nor rebuild th
     timers.shift()();
     assert.equal(renders,1);
 });
+
+test('evaluation-running views retain results obtained through the native snapshot contract', () => {
+    let answer={state:'FRESH',scope:'today',revision:1,data:[{trade_id:326,actual_pnl:125.5}]};
+    const context={
+        STATE:{activeTab:'positions'},JSON,Object,Date,safeParseNB:JSON.parse,
+        NativeBridge:{getMLDisplaySnapshot:()=>JSON.stringify(answer)},
+        setTimeout:()=>{throw Error('hidden ML must not schedule UI polling');}
+    };
+    vm.createContext(context);
+    vm.runInContext(['readMLDisplaySnapshot','getMLEvaluationOutcomesCached'].map(fn).join('\n'),context);
+    const loaded=context.getMLEvaluationOutcomesCached();
+    assert.equal(loaded,context.STATE.mlEvaluationOutcomes);
+    assert.equal(context.STATE.mlEvaluationOutcomes[0].trade_id,326);
+    answer={...answer,state:'STALE',revision:2,error:'offline'};
+    context.getMLEvaluationOutcomesCached();
+    // The actual renderML evaluation-running branch reads this retained state.
+    assert.equal(context.STATE.mlEvaluationOutcomes[0].actual_pnl,125.5);
+});
