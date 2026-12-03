@@ -72,6 +72,6 @@ test('boot wiring: restored tab wins, open-trades default otherwise; no action r
   assert.ok(boot.indexOf('const b512Plan = b512RestoreUiState(b512ValidTabs);') < boot.indexOf('await '), 'restore precedes the first await');
   assert.match(boot, /if \(!b512Plan && b512NavGen === b515NavGenAfterRestore && readNativeJson\('getOpenTrades', \[\]\)\.length > 0\) \{\s*switchTab\('positions'\);/);
   assert.match(boot, /b512BindUiStatePersistence\(\);/);
-  assert.match(app, /function switchTab\(tabName\) \{[\s\S]*?STATE\.activeTab = tabName;\s*b512NavGen\+\+;[^\n]*\n\s*b512SaveUiState\(\);\s*\}/);
+  assert.match(app, /function switchTab\(tabName\) \{[\s\S]*?STATE\.activeTab = tabName;\s*b512NavGen\+\+;[^\n]*\n\s*b512SaveUiState\(\);/);
   assert.doesNotMatch(block, /placeOrder|sendOrder|execute|submit|getOpenTrades|AndroidBridge|\.value\b/);
 });

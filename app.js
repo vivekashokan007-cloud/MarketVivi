@@ -1823,6 +1823,13 @@ function proposalSummaryText(row) {
 }
 
 async function loadApprovedBranchProposals(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        const cached = readNativeJson('getApprovedBranchProposals', []);
+        const rows = readMLDisplaySnapshot('proposals', 50, cached);
+        STATE.approvedBranchProposals = Array.isArray(rows) ? rows : [];
+        STATE.approvedBranchProposalsAt = Date.now();
+        return STATE.approvedBranchProposals;
+    }
     const ttlMs = 2 * 60 * 1000;
     const now = Date.now();
     if (!force && Array.isArray(STATE.approvedBranchProposals) && (now - STATE.approvedBranchProposalsAt) < ttlMs) {
@@ -2158,7 +2165,43 @@ function parseMLStatus(raw) {
     };
 }
 
+// Native display reads return published snapshots and queue bounded background work.
+function readMLDisplaySnapshot(key, limit, fallback) {
+    STATE.mlDisplayStates = STATE.mlDisplayStates || {};
+    STATE.mlDisplayData = STATE.mlDisplayData || {};
+    const previous = STATE.mlDisplayStates[key];
+    let snapshot = null;
+    if (typeof NativeBridge.getMLDisplayState === 'function') {
+        snapshot = safeParseNB(NativeBridge.getMLDisplayState(key, limit), null);
+    }
+    if (!snapshot || snapshot.scope !== previous?.scope || snapshot.revision !== previous?.revision) {
+        snapshot = safeParseNB(NativeBridge.getMLDisplaySnapshot(key, limit), null);
+        STATE.mlDisplayData[key] = snapshot?.data ?? fallback;
+    }
+    STATE.mlDisplayStates[key] = snapshot || { state: 'FAILED', error: 'INVALID_SNAPSHOT' };
+    if (STATE.activeTab === 'ml' && !readMLDisplaySnapshot.timer) {
+        readMLDisplaySnapshot.timer = setTimeout(function pollDisplayChanges() {
+            readMLDisplaySnapshot.timer = null;
+            if (STATE.activeTab !== 'ml' || document.visibilityState === 'hidden') return;
+            const limits = {model:1, decisions:120, outcomes:1000, lanes:1000, teacher:1, snapshots:5, proposals:50};
+            const changed = typeof NativeBridge.getMLDisplayState !== 'function' ||
+                Object.entries(STATE.mlDisplayStates).some(([resource, previous]) => {
+                    const current = safeParseNB(NativeBridge.getMLDisplayState(resource, limits[resource]), null);
+                    return current?.scope !== previous?.scope || current?.revision !== previous?.revision;
+                });
+            if (changed) renderML();
+            if (!readMLDisplaySnapshot.timer) {
+                readMLDisplaySnapshot.timer = setTimeout(pollDisplayChanges, 3000);
+            }
+        }, 3000);
+    }
+    return STATE.mlDisplayData[key] ?? fallback;
+}
+
 function getMLModelStatusCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('model', 1, {});
+    }
     const ttlMs = 5 * 60 * 1000;
     const now = Date.now();
     if (!force && STATE.mlModelStatus && (now - STATE.mlModelStatusAt) < ttlMs) {
@@ -2174,6 +2217,9 @@ function getMLModelStatusCached(force = false) {
 }
 
 function getMLDecisionsCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('decisions', 120, []);
+    }
     const ttlMs = 90 * 1000;
     const now = Date.now();
     if (!force && Array.isArray(STATE.mlDecisions) && (now - STATE.mlDecisionsAt) < ttlMs) {
@@ -2189,6 +2235,9 @@ function getMLDecisionsCached(force = false) {
 }
 
 function getMLEvaluationOutcomesCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('outcomes', 1000, []);
+    }
     const ttlMs = 90 * 1000;
     const now = Date.now();
     if (!force && Array.isArray(STATE.mlEvaluationOutcomes) && (now - STATE.mlEvaluationOutcomesAt) < ttlMs) {
@@ -2204,6 +2253,9 @@ function getMLEvaluationOutcomesCached(force = false) {
 }
 
 function getMLEvaluationLaneSummaryCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('lanes', 1000, {});
+    }
     const ttlMs = 90 * 1000;
     const now = Date.now();
     if (!force && STATE.mlEvaluationLaneSummary && (now - (STATE.mlEvaluationLaneSummaryAt || 0)) < ttlMs) {
@@ -2219,6 +2271,9 @@ function getMLEvaluationLaneSummaryCached(force = false) {
 }
 
 function getMLTeacherResearchReportCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('teacher', 1, {});
+    }
     const ttlMs = 90 * 1000;
     const now = Date.now();
     if (!force && STATE.mlTeacherResearchReport && (now - (STATE.mlTeacherResearchReportAt || 0)) < ttlMs) {
@@ -2234,6 +2289,9 @@ function getMLTeacherResearchReportCached(force = false) {
 }
 
 function getMLBrainSnapshotsCached(force = false) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        return readMLDisplaySnapshot('snapshots', 5, []);
+    }
     const ttlMs = 90 * 1000;
     const now = Date.now();
     if (!force && Array.isArray(STATE.mlBrainSnapshots) && (now - STATE.mlBrainSnapshotsAt) < ttlMs) {
@@ -5956,7 +6014,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.119', build: 550, app_js_v: 1414 };
+const M0_PWA_IDENTITY = { version: '2.6.120', build: 551, app_js_v: 1415 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -7505,7 +7563,8 @@ function renderAll(snapshot = null) {
         renderWatchlist(snap);
         try { if (typeof slTraceObserveTrade === 'function') slTraceObserveTrade('render'); } catch (e) { /* trace optional */ }
         renderPosition(snap);
-        renderML(snap);
+        if (STATE.activeTab === 'ml' || typeof NativeBridge === 'undefined' ||
+            typeof NativeBridge.getMLDisplaySnapshot !== 'function') renderML(snap);
         renderDebug(snap);
         renderFooter(snap);
         updateLockScanUi(snap);
@@ -9816,6 +9875,9 @@ function mlClassANoBaselineProof(service = {}, report = {}) {
 }
 
 function renderML(snapshot = null) {
+    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
+        STATE.approvedBranchProposals = readMLDisplaySnapshot('proposals', 50, STATE.approvedBranchProposals || []);
+    }
     const el = document.getElementById('ml-content');
     if (!el) return;
 
@@ -10654,7 +10716,14 @@ function renderML(snapshot = null) {
         </section>
     `;
 
-    el.innerHTML = html;
+    const pendingDisplays = Object.entries(STATE.mlDisplayStates || {})
+        .filter(([, snapshot]) => snapshot.state !== 'FRESH');
+    const displayNotice = pendingDisplays.length
+        ? '<div class="empty-state">ML data ' + pendingDisplays.map(([key, snapshot]) =>
+            escapeHtml(key + ' ' + String(snapshot.state || 'UNKNOWN').toLowerCase())).join(' · ') +
+            '. Available cached results are shown below.</div>'
+        : '';
+    el.innerHTML = displayNotice + html;
 }
 
 function renderFooter(snapshot = null) {
@@ -11268,6 +11337,8 @@ function switchTab(tabName) {
     STATE.activeTab = tabName;
     b512NavGen++;                        // b512 R2: any newer navigation invalidates pending restore-scroll callbacks
     b512SaveUiState();
+    if (tabName === 'ml' && typeof NativeBridge !== 'undefined' &&
+        typeof NativeBridge.getMLDisplaySnapshot === 'function') renderML();
 }
 
 // ═══════════════════════════════════════════════════════════════
