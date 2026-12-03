@@ -349,9 +349,7 @@
     refresh() {
       if (!bridgeAvailable()) return;
       try {
-        const filterArg = this.state.filter === 'ALL'
-          ? null
-          : JSON.stringify({ filter: this.state.filter });
+        const filterArg = JSON.stringify({ filter: this.state.filter, limit: 120 });
         const json = getBridge().getLogBuffer(filterArg);
         const entries = JSON.parse(json || '[]');
         this.render(entries);
