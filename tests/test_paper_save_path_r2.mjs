@@ -67,7 +67,7 @@ execSync('python3 tests/_extract_paper_fns.py', {
 });
 let extracted = fs.readFileSync(extractOut, 'utf8');
 // Append takeTradeImpl and minimal deps that extractor may not include.
-for (const n of ['finiteNumberOrNull','readValidatedMorningFiiDii','computeFiiDerivNet','readVixPreviousCloseAttribution','bnfNewEntryAllowed','takeTradeImpl']) {
+for (const n of ['finiteNumberOrNull','readValidatedMorningFiiDii','computeFiiDerivNet','readVixPreviousCloseAttribution','bnfNewEntryAllowed','presentCloudSavedEntry','takeTradeImpl']) {
   try {
     const body = extractFunction(appSrc, n);
     if (!extracted.includes(`function ${n}`) && !extracted.includes(`async function ${n}`)) {
@@ -151,7 +151,7 @@ const sandbox = {
     async updateTrade() { return true; },
   },
   findCandidateById: (id) => candidates[id] || null,
-  addOpenTradeToState: (t) => { sandbox.STATE.openTrades.push(t); },
+  addOpenTradeToState: (t) => { sandbox.STATE.openTrades.push(t); return { ok: true }; },
   playSound: () => {},
   switchTab: () => {},
   renderAll: () => {},

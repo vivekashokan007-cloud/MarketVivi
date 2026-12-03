@@ -1373,21 +1373,56 @@ function addOpenTradeToState(trade, opts) {
     const openTrades = currentOpenTrades().filter(t => String(t.id) !== tradeId);
     STATE.openTrades = [...openTrades, trade];
     const ack = publishOpenTradeCommand(opts && opts.restore ? 'restore' : 'upsert', trade);
-    if (!ack.ok && (ack.outcome === 'REFUSED_CLOSED' || ack.outcome === 'REFUSED_DURABLE_CLOSE')) {
+    if (!ack.ok && OPEN_TRADE_FINAL_REFUSALS.has(ack.outcome)) {
         // native closed this id locally: never show or keep it as an open position
         STATE.openTrades = (Array.isArray(STATE.openTrades) ? STATE.openTrades : []).filter(t => String(t.id) !== tradeId);
     }
     return ack;
 }
 
-function removeOpenTradeFromState(tradeId) {
+function presentCloudSavedEntry(trade) {
+    const ack = addOpenTradeToState(trade);
+    if (ack.ok) playSound('entry');
+    else if (trade.paper) alert('Paper entry saved in Supabase, but this device did not confirm it for position monitoring. Do not submit the entry again; check Positions after sync.');
+    switchTab('positions');
+    renderAll();
+    return ack;
+}
+
+function saveOfflinePaperEntry(trade) {
+    // Only the typed native acknowledgement proves a save. Avoid an unacknowledged legacy whole-list write.
+    if (!openTradeCommandsAvailable()) {
+        alert('Paper entry was not saved on this device. Check the app connection and try again.');
+        return false;
+    }
+    const id = trade.id || `paper-local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    trade.id = id;
+    trade.local_only = true;
+    const ack = sendOpenTradeCommand('upsert', trade);
+    if (!ack.ok) {
+        // No invisible process-local retry for an unsaved offline action. Leave the user free to retry.
+        addNotificationLog('Paper entry not saved', `${id}: ${ack.outcome || 'UNKNOWN'}`, 'urgent');
+        alert('Paper entry was not saved on this device. It was not opened. You can try again.');
+        return false;
+    }
+    const open = currentOpenTrades().filter(t => String(t.id) !== String(id));
+    STATE.openTrades = [...open, trade];
+    playSound('entry');
+    switchTab('positions');
+    renderAll();
+    addNotificationLog('Paper Trade Local Only', 'Paper entry saved on this device. Supabase did not confirm an insert.', 'caution');
+    alert('Paper entry saved on this device only.');
+    return true;
+}
+
+function removeOpenTradeFromState(tradeId, { alreadyRemovedNatively = false } = {}) {
     const id = String(tradeId ?? '');
     const stateTrades = Array.isArray(STATE.openTrades) ? STATE.openTrades : [];
     const nativeTrades = readNativeJson('getOpenTrades', []);
     const source = nativeTrades.length ? nativeTrades : stateTrades;
     STATE.openTrades = source.filter(t => String(t.id) !== id);
     if (STATE.renderedOpenTradesById && id) delete STATE.renderedOpenTradesById[id];
-    if (id) publishOpenTradeCommand('remove', id);   // the only operation that records a close decision natively
+    if (id && !alreadyRemovedNatively) publishOpenTradeCommand('remove', id);
     return STATE.openTrades.length;
 }
 
@@ -4041,9 +4076,9 @@ function ev12NativeSnapshot(trade) {
         ev_trade_uid: es.ev_trade_uid ?? null, planned_exit_session: es.planned_exit_session ?? null };
 }
 
-function recordClosedTradeToNative(trade, closePatch) {
+function recordClosedTradeToNative(trade, closePatch, pendingRemotePatch = null) {
     const bridge = window.NativeBridge || window.AndroidBridge;
-    if (!bridge?.recordClosedTrade || !trade?.id) return;
+    if (!bridge?.recordClosedTrade || !trade?.id) return false;
     const extrema = buildGrossExtremaCloseFields({
         peak_pnl: closePatch.peak_pnl,
         trough_pnl: closePatch.trough_pnl,
@@ -4078,10 +4113,12 @@ function recordClosedTradeToNative(trade, closePatch) {
             net_status: closePatch.close_trace_json.net_status ?? null,
         } : null,
     };
+    if (pendingRemotePatch) record.pending_supabase_patch = pendingRemotePatch;
     try {
-        bridge.recordClosedTrade(JSON.stringify(record));
+        return bridge.recordClosedTrade(JSON.stringify(record)) === true;
     } catch (error) {
         console.warn('Native closed-trade risk ledger update failed:', error);
+        return false;
     }
 }
 
@@ -4663,10 +4700,7 @@ async function takeTradeImpl(candidateId, isPaper = false) {
         // just-taken analysis trade invisible on the position tab until the next
         // native sync. addOpenTradeToState dedupes by id, so this cannot
         // double-count paper capacity.
-        addOpenTradeToState(trade);
-        playSound('entry');
-        switchTab('positions');
-        renderAll();
+        presentCloudSavedEntry(trade);
 
         // b105: Write full ML decision record for execution-quality tracking.
         // ML scores are nullable until a trained model exists.
@@ -4791,10 +4825,7 @@ async function takeTradeImpl(candidateId, isPaper = false) {
         const retry = await DB.insertTrade(essentialTrade);
         if (retry) {
             trade.id = retry.id;
-            addOpenTradeToState(trade);
-            playSound('entry');
-            switchTab('positions');
-            renderAll();
+            presentCloudSavedEntry(trade);
             // Now try to update with full context (non-blocking)
             DB.updateTrade(retry.id, {
                 force_f1: trade.force_f1, force_f2: trade.force_f2, force_f3: trade.force_f3,
@@ -4807,14 +4838,7 @@ async function takeTradeImpl(candidateId, isPaper = false) {
             }).catch(() => {});
         } else {
             if (isPaper) {
-                trade.id = `paper-local-${Date.now()}`;
-                trade.local_only = true;
-                addOpenTradeToState(trade);
-                playSound('entry');
-                switchTab('positions');
-                renderAll();
-                addNotificationLog('Paper Trade Local Only', 'Supabase insert failed; paper trade saved locally on this device.', 'caution');
-                alert('⚠️ Paper trade saved locally only. Supabase calibration upload failed.');
+                saveOfflinePaperEntry(trade);
             } else {
                 alert('❌ Trade log failed! Use Manual Log on Position tab.\nCheck Debug panel for error details.');
             }
@@ -4952,10 +4976,7 @@ async function logManualTrade() {
     const saved = await DB.insertTrade(trade);
     if (saved) {
         trade.id = saved.id;
-        addOpenTradeToState(trade);
-        playSound('entry');
-        switchTab('positions');
-        renderAll();
+        presentCloudSavedEntry(trade);
         if (!(JSON.parse(NativeBridge.getServiceStatus() || '{}').running)) startWatchLoop();
     } else {
         // Retry with essential fields only
@@ -4989,10 +5010,7 @@ async function logManualTrade() {
         const retry = await DB.insertTrade(essentialTrade);
         if (retry) {
             trade.id = retry.id;
-            addOpenTradeToState(trade);
-            playSound('entry');
-            switchTab('positions');
-            renderAll();
+            presentCloudSavedEntry(trade);
             if (!(JSON.parse(NativeBridge.getServiceStatus() || '{}').running)) startWatchLoop();
             // Try to add full snapshot (non-blocking)
             DB.updateTrade(retry.id, {
@@ -5000,6 +5018,8 @@ async function logManualTrade() {
                 entry_pcr: trade.entry_pcr, entry_bias_net: trade.entry_bias_net,
                 entry_snapshot: trade.entry_snapshot
             }).catch(() => {});
+        } else if (isPaper) {
+            saveOfflinePaperEntry(trade);
         } else {
             alert('❌ Manual trade log failed! Check Debug panel for error.');
         }
@@ -5205,6 +5225,9 @@ async function closeTrade(tradeId, exitReason) {
         return closeTrade(tradeId, exitReason);
     }
 
+    const ev12Experiment = isEvRuleBTrade(trade);
+    const ordinaryPaper = isPaper && !ev12Experiment;
+    let nativeCloseSaved = false;
     try {
         const latestPoll = latestPollData();
         // Calculate hold duration
@@ -5224,10 +5247,12 @@ async function closeTrade(tradeId, exitReason) {
 
         const validatedRow = isPaper ? readValidatedExtrema([trade])[String(trade.id)] : null;
 
-        // b108: Remove from STATE and re-render IMMEDIATELY — don't wait for Supabase
-        // Trade disappears from Position tab right away regardless of network
-        removeOpenTradeFromState(tradeId); // push removal to Kotlin now
-        renderAll();    // re-render immediately — card gone from UI
+        // Experiment trades retain their arbitration and rollback flow. Ordinary Paper must remain open
+        // until the complete native close (history, pending ledger and removal) is acknowledged.
+        if (!ordinaryPaper) {
+            removeOpenTradeFromState(tradeId);
+            renderAll();
+        }
 
         const grossWon = grossClosePnl > 0;
         const netWon = isPaper && netClosePnl !== null ? netClosePnl > 0 : null;
@@ -5369,20 +5394,24 @@ async function closeTrade(tradeId, exitReason) {
         // EV12 (Codex C2): a manual close of a Rule B experiment trade goes through the SAME conditional arbitration as
         // the Rule B writer (journal -> status='OPEN' update -> digest readback). It is recorded natively as closed
         // only once the manual writer is proven to have won; it never overwrites a confirmed Rule B close.
-        const ev12Experiment = isEvRuleBTrade(trade);
-        // Persist the risk-relevant close locally before the remote write. The
-        // next native brain poll can enforce the daily STOP even if Supabase is
-        // slow or this WebView reloads. (Experiment trades: after arbitration.)
-        if (!ev12Experiment) recordClosedTradeToNative(trade, closePatch);
-        // Strip non-column meta before remote write (peak/trough remain).
+        const localOnly = ordinaryPaper && trade.local_only === true;
+        // Keep the exact pending cloud update in the same durable native record when a cloud row exists.
         const remoteClosePatch = { ...closePatch };
-        delete remoteClosePatch.peak_pnl_validity;
-        delete remoteClosePatch.trough_pnl_validity;
-        delete remoteClosePatch.extrema_basis;
-        delete remoteClosePatch.extrema_unit;
-        delete remoteClosePatch.extrema_source;
-        delete remoteClosePatch.extrema_contract_version;
-        delete remoteClosePatch.close_extrema_meta;
+        for (const key of ['peak_pnl_validity', 'trough_pnl_validity', 'extrema_basis', 'extrema_unit', 'extrema_source', 'extrema_contract_version', 'close_extrema_meta']) {
+            delete remoteClosePatch[key];
+        }
+        if (ordinaryPaper) {
+            nativeCloseSaved = recordClosedTradeToNative(trade, closePatch, localOnly ? null : remoteClosePatch);
+            if (!nativeCloseSaved) {
+                addNotificationLog('Paper close not saved', `${trade.id}: the device did not confirm the close. The position remains open; try again.`, 'urgent');
+                alert('Paper close was not saved. The position remains open. You can try again.');
+                return;
+            }
+            removeOpenTradeFromState(tradeId, { alreadyRemovedNatively: openTradeCommandsAvailable() });
+            renderAll();
+        } else if (!ev12Experiment) {
+            recordClosedTradeToNative(trade, closePatch);
+        }
         if (ev12Experiment) {
             const arb = await ev12ManualClose(trade, closePatch, remoteClosePatch);
             if (arb.state === 'RULE_B_WON') {
@@ -5407,8 +5436,8 @@ async function closeTrade(tradeId, exitReason) {
             // won: the shared update below rewrites the IDENTICAL journaled manual patch (idempotent, same digest)
             if (arb.patch) Object.assign(remoteClosePatch, arb.patch);
         }
-        const closeSynced = await DB.updateTrade(trade.id, remoteClosePatch);
-        if (!closeSynced) {
+        const closeSynced = !localOnly && await DB.updateTrade(trade.id, remoteClosePatch);
+        if (!closeSynced && !localOnly) {
             addNotificationLog('Trade Close Sync Failed', `${trade.id}: closed locally but Supabase update failed. Check Logs tab.`, 'urgent');
         }
 
@@ -5455,7 +5484,12 @@ async function closeTrade(tradeId, exitReason) {
         }
     } catch (err) {
         console.error('closeTrade error:', err);
-        // Even if something fails, ensure trade is removed from UI
+        if (ordinaryPaper) {
+            alert(nativeCloseSaved
+                ? `Paper close saved on this device. Supabase sync was not confirmed: ${err.message}`
+                : `Paper close was not saved. The position remains open: ${err.message}`);
+            return;
+        }
         removeOpenTradeFromState(tradeId);
         renderAll();
         alert(`Exit logged locally. Supabase sync may have failed: ${err.message}`);

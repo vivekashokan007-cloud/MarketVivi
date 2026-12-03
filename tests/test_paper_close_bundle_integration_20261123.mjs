@@ -13,7 +13,7 @@ const names = ['asFiniteNumber', 'parsedObject', 'currentPnlValue', 'buildCloseL
   'buildGrossExtremaCloseFields', 'buildNormalizedCloseExtremaPayload', 'moneyOrUnavailable',
   'assertPersistedCloseReasonProvenance', 'closeTrade', 'loadSingleLegStore', 'renderSingleLegCard'];
 function setup() {
-  const saved = [], remote = [], fees = [], alerts = [];
+  const saved = [], remote = [], fees = [], alerts = [], removed = [], events = [];
   const t = { id:'320', paper:true, index_key:'NF', strategy_type:'BEAR_PUT', sell_strike:25450,
     buy_strike:25600, sell_type:'PE', buy_type:'PE', current_pnl:90, current_premium:99,
     entry_date:new Date(Date.now()-3600000).toISOString(), peak_pnl:999999, trough_pnl:-999999 };
@@ -33,13 +33,14 @@ function setup() {
     nativeBridge:()=>bridge,safeParseNB:x=>JSON.parse(x),findOpenTradeById:()=>t,
     requestFreshPaperCloseQuote:async()=>quote,setPaperCloseBusy:()=>{},latestPollData:()=>({}),
     friendlyType:x=>x,confirm:()=>true,alert:x=>alerts.push(x),readNativeJson:()=>({strikes:{25450:{PE:{bid:800,ask:801}},25600:{PE:{bid:900,ask:901}}}}),
-    removeOpenTradeFromState:()=>{},renderAll:()=>{},isEvRuleBTrade:()=>false,
-    recordClosedTradeToNative:(_,patch)=>saved.push(JSON.parse(JSON.stringify(patch))),
-    DB:{updateTrade:async(_,patch)=>{remote.push(JSON.parse(JSON.stringify(patch)));return true;}},addNotificationLog:()=>{},
+    removeOpenTradeFromState:(id,opts)=>removed.push({id,opts}),renderAll:()=>{},isEvRuleBTrade:()=>false,
+    openTradeCommandsAvailable:()=>true,
+    recordClosedTradeToNative:(_,patch)=>{saved.push(JSON.parse(JSON.stringify(patch)));return true;},
+    DB:{updateTrade:async(_,patch)=>{remote.push(JSON.parse(JSON.stringify(patch)));return true;}},addNotificationLog:title=>events.push(title),
     resumeSingleLegPending:()=>{},singleLegEnabled:()=>true,getIndexSelector:()=> 'BOTH',SINGLE_LEG_PENDING:{},
     iaEsc:x=>String(x),singleLegCapital:()=>({status:'SET',capital:1000000}),iaTodayIst:()=> '2026-11-23'};
   vm.createContext(c);vm.runInContext('let SINGLE_LEG_STORE = null;\n'+names.map(fn).join('\n'),c);
-  return {c,t,quote,validated,saved,remote,fees,alerts,bridge};
+  return {c,t,quote,validated,saved,remote,fees,alerts,bridge,removed,events};
 }
 test('actual close uses accepted legs for fees, native ledger and remote patch; gross extrema can be below close',async()=>{
   const h=setup();await h.c.closeTrade('320','Manual');
@@ -85,4 +86,35 @@ test('degraded close metadata survives the actual close unchanged',async()=>{
     close_quote_degraded_reason:'quote_invalid_after_one_refresh:source_stale',close_quote_refresh_attempted:true});
   await h.c.closeTrade('320','Manual');assert.deepEqual(h.alerts,[]);
   for(const patch of [h.saved[0],h.remote[0]]) assert.deepEqual(patch.close_trace_json.paper_close_quote,h.quote);
+});
+
+test('actual Paper close retains the open position when the real bridge helper returns false, then saves before remote sync on retry', async()=>{
+  const h=setup(); const records=[];
+  h.c.ev12NativeSnapshot=()=>null;
+  let diskOk=false;
+  h.bridge.recordClosedTrade=raw=>{if(!diskOk)return false;records.push(JSON.parse(raw));return true;};
+  vm.runInContext(fn('recordClosedTradeToNative'),h.c);
+  await h.c.closeTrade('320','Manual');
+  assert.equal(records.length,0);
+  assert.equal(h.removed.length,0);
+  assert.equal(h.remote.length,0);
+  assert.match(h.alerts[0], /not saved.*remains open/i);
+  assert.ok(!h.events.some(x=>x.includes('Trade Closed')));
+  diskOk=true;
+  h.c.DB.updateTrade=async(_,patch)=>{h.remote.push(JSON.parse(JSON.stringify(patch)));return false;};
+  await h.c.closeTrade('320','Manual');
+  assert.equal(records.length,1);
+  assert.equal(h.removed.length,1);
+  assert.equal(h.removed[0].opts.alreadyRemovedNatively,true);
+  assert.equal(h.remote.length,1);
+  assert.deepEqual(records[0].pending_supabase_patch,h.remote[0]);
+  assert.ok(h.events.includes('Trade Close Sync Failed'));
+});
+test('actual local-only Paper close needs a durable native acknowledgement and never updates a nonexistent cloud row', async()=>{
+  const h=setup();h.t.local_only=true;
+  await h.c.closeTrade('320','Manual');
+  assert.equal(h.saved.length,1);
+  assert.equal(h.removed.length,1);
+  assert.equal(h.remote.length,0);
+  assert.ok(!h.events.includes('Trade Close Sync Failed'));
 });

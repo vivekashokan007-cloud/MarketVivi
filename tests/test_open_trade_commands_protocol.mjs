@@ -142,7 +142,7 @@ function loadPwa(native, { state = {}, db = {} } = {}) {
   vm.createContext(ctx);
   const code = [fn('nativeBridge'), fn('safeParseNB'), fn('readNativeJson'), fn('readNativeValue'), fn('mergeGrossPeak'), fn('mergeGrossTrough'),
     fn('currentOpenTrades'), fn('findOpenTradeById'), fn('ev12NativeOpenIds'), fn('ev12InstallOpen'), fn('openPositionsEmptyHtml'),
-    protocolRegion, fn('loadOpenTrade', true)].join('\n');
+    protocolRegion, fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
   vm.runInContext(code, ctx);
   vm.runInContext(resumeSrc, ctx);
   return { ctx, base, native, logs, warns, bridge, resume: () => base.__resume(), STATE: base.STATE, run: (c) => vm.runInContext(c, ctx) };
@@ -368,4 +368,33 @@ test('static: only the two rollback sites ask for restore; a new acceptance is a
   assert.match(notRecorded, /ev12InstallOpen\(trade, \{ restore: true \}\)/);
   assert.match(fn('ev12RecoverAcceptances', true), /ev12InstallOpen\(trade, \{ restore: true \}\)/);
   assert.match(fn('ev12PersistAcceptance', true), /if \(!ev12InstallOpen\(trade\)\)/);
+});
+
+test('actual manual Paper entry only reports saved after an offline native acknowledgement, and retries cleanly after a view reload', async()=>{
+  const n=makeNative();
+  const makeView=()=>{
+    const alerts=[], sounds=[];
+    const p=loadPwa(n,{state:{bnfExpiry:'2026-12-29',tradeMode:'intraday'},db:{insertTrade:async()=>null}});
+    const entries={'mt-type':'BEAR_PUT','mt-index':'BNF','mt-sell':'45000','mt-buy':'45100','mt-sell-ltp':'95','mt-buy-ltp':'110'};
+    p.base.document.getElementById=k=>k==='mt-paper'?{checked:true}:entries[k]?{value:entries[k]}:null;
+    Object.assign(p.base,{alert:x=>alerts.push(x),playSound:x=>sounds.push(x),switchTab:()=>{},
+      C:{CREDIT_TYPES:[],BNF_LOT:30},bd:{},API:{minutesSinceOpen:()=>20},bnfNewEntryAllowed:()=>true,
+      canPaperTrade:()=>true,parseFloat,readValidatedMorningFiiDii:()=>({}),readVixPreviousCloseAttribution:()=>({})});
+    for(const k of ['getLatestPoll','getBaseline','getBnfChain','getBnfBreadth','getGlobalDirection'])p.bridge[k]=()=>'{}';
+    return {p,alerts,sounds};
+  };
+  n.failNext=['FAIL'];
+  const a=makeView();
+  await a.p.run('logManualTrade()');
+  assert.equal(n.list.length,0);
+  assert.deepEqual(a.sounds,[]);
+  assert.match(a.alerts[0],/not saved/);
+  assert.deepEqual(ids(a.p.STATE.openTrades),[]);
+  assert.deepEqual(plain(a.p.STATE.nativeOpenPending || {}),{});
+  const b=makeView();
+  await b.p.run('logManualTrade()');
+  assert.equal(n.list.length,1);
+  assert.equal(n.list[0].local_only,true);
+  assert.deepEqual(b.sounds,['entry']);
+  assert.match(b.alerts[0],/saved on this device only/);
 });

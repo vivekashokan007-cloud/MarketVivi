@@ -40,7 +40,7 @@ execSync('python3 tests/_extract_paper_fns.py', {
   cwd: root, stdio: 'pipe', env: { ...process.env, PAPER_EXTRACT_OUT: extractOut },
 });
 let extracted = fs.readFileSync(extractOut, 'utf8');
-for (const n of ['finiteNumberOrNull','readValidatedMorningFiiDii','computeFiiDerivNet','readVixPreviousCloseAttribution','bnfNewEntryAllowed','takeTradeImpl']) {
+for (const n of ['finiteNumberOrNull','readValidatedMorningFiiDii','computeFiiDerivNet','readVixPreviousCloseAttribution','bnfNewEntryAllowed','presentCloudSavedEntry','takeTradeImpl']) {
   const body = extractFunction(appSrc, n);
   if (!extracted.includes(`function ${n}`) && !extracted.includes(`async function ${n}`)) {
     extracted += '\n\n' + body;
@@ -109,7 +109,7 @@ const sandbox = {
     async updateTrade() { return true; },
   },
   findCandidateById: (id) => candidates[id] || null,
-  addOpenTradeToState: (t) => { sandbox.STATE.openTrades.push(t); },
+  addOpenTradeToState: (t) => { sandbox.STATE.openTrades.push(t); return { ok: true }; },
   playSound: () => {}, switchTab: () => {}, renderAll: () => {}, addNotificationLog: () => {},
   friendlyType: (t) => String(t || ''),
   realMarginValue: () => 10000, numericField: () => null,

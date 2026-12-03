@@ -133,10 +133,10 @@ test('C2: restart with the Rule B writer pending (journaled) confirms with the s
 });
 
 test('C2: non-experiment manual close path is unchanged (unconditional DB.updateTrade, native record first)', () => {
-  assert.match(src, /const closeSynced = await DB\.updateTrade\(trade\.id, remoteClosePatch\);/);
+  assert.match(src, /const closeSynced = !localOnly && await DB\.updateTrade\(trade\.id, remoteClosePatch\);/);
   // experiment branch returns before the shared write unless the manual writer WON (then the identical patch)
   const i = src.indexOf('if (ev12Experiment) {\n            const arb');
-  const j = src.indexOf('const closeSynced = await DB.updateTrade(trade.id, remoteClosePatch);');
+  const j = src.indexOf('const closeSynced = !localOnly && await DB.updateTrade(trade.id, remoteClosePatch);');
   assert.ok(i > 0 && j > i);
   assert.match(src.slice(i, j), /if \(arb\.patch\) Object\.assign\(remoteClosePatch, arb\.patch\);/);
   const t = { id: 1, paper: true, entry_snapshot: { selection_source: 'pc2' } };

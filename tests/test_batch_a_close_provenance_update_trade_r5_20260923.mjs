@@ -180,11 +180,11 @@ assert.strictEqual(typeof sandbox.DB.updateTrade, 'function');
 // --- Case 6 R5: closeTrade false → Trade Close Sync Failed ---
 {
   assert.ok(
-    /const closeSynced = await DB\.updateTrade\(trade\.id, remoteClosePatch\);/.test(appJs),
+    /const closeSynced = !localOnly && await DB\.updateTrade\(trade\.id, remoteClosePatch\);/.test(appJs),
     'closeTrade must await DB.updateTrade'
   );
   assert.ok(
-    /if\s*\(\s*!closeSynced\s*\)\s*\{[\s\S]*?Trade Close Sync Failed/.test(appJs),
+    /if\s*\(\s*!closeSynced\s*&&\s*!localOnly\s*\)\s*\{[\s\S]*?Trade Close Sync Failed/.test(appJs),
     'closeTrade must record Trade Close Sync Failed when updateTrade returns false'
   );
   const notifications = [];

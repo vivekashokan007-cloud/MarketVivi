@@ -156,7 +156,7 @@ test('R3: a manual close that won the race is recorded as MANUAL_CLOSE_CONFLICT,
   // the experiment manual close goes through the shared arbitration (no unconditional DB.updateTrade)
   assert.match(src, /const arb = await ev12ManualClose\(trade, closePatch, remoteClosePatch\);/);
   assert.match(src, /if \(arb\.state !== 'MANUAL_WON'\) \{/);
-  assert.match(src, /if \(!ev12Experiment\) recordClosedTradeToNative\(trade, closePatch\);/);
+  assert.match(src, /if \(ordinaryPaper\) \{\s*nativeCloseSaved = recordClosedTradeToNative\(trade, closePatch, localOnly \? null : remoteClosePatch\);/);
   const m = sandbox(); const t = openRuleB(m, 9006);
   assert.equal(m.ev12NoteManualClose(t), 'MANUAL_PENDING');          // pending, not remote-confirmed
   assert.deepEqual(m.NativeBridge.manual, [['9006', ACC.decision_id]]);
