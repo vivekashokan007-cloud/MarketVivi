@@ -83,6 +83,7 @@ jobs:
             app/src/main/java/com/marketradar/app/MainActivity.kt
             app/src/main/java/com/marketradar/app/NativeBridge.kt
             app/src/main/java/com/marketradar/app/BackgroundResume.kt
+            app/src/test/resources/open_trades/command_vectors.json
           sparse-checkout-cone-mode: false
 
       - name: Validate app syntax
