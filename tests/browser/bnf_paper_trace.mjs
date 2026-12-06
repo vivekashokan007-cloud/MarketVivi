@@ -72,6 +72,9 @@ class Phone {
         this.flush();                                           // the coordinator flushes the outbox after a tap
         return out;
       }
+      case 'setBnfPaperSettlementValue':                          // mirrors BnfDecisionCoordinator.recordSettlementValue
+        return py(`import bnf_paper_entry_v1 as e\nprint(e.ingest_settlement_value_json(a[0], json.dumps({'expiry': a[1], 'value': a[2], 'published_ms': a[4], 'source': 'OWNER_ENTERED_FROM_NSE_PUBLICATION', 'source_ref': a[3]}), a[4]))`,
+          [this.dir, args[0], args[1], args[2], this.now]);
       default: return 'null';
     }
   }
@@ -260,6 +263,35 @@ text = await show(s, p3);
 check('the changed recommendation expired the tap; neither the call nor the new trade opened', led.status === 'EXPIRED_TRADE_CHANGED' && p3.overview().length === 0, { led, ov: p3.overview() });
 check('screen shows the updated recommendation and the expiry notice', /Last admit request: EXPIRED_TRADE_CHANGED/.test(text) && /Enter LONG PE/.test(text), text.slice(0, 500));
 step('S11_changed_recommendation', { tapped_decision: D3, ledger_status: led.status, new_card: p3.card().structure, positions: p3.overview().length });
+await s.ctx.close();
+
+// ================================ scenario 4: expiry -- no exit possible, official settlement booked once ====================
+const EXP = d => new Date(Date.UTC(2026, 11, 29, d[0] - 5, d[1] - 30, d[2] || 0)).getTime();   // 29-Dec-2026 IST h:m
+const DEADLINE = EXP([15, 15]), CLOSE = EXP([15, 30]), LATE = EXP([16, 10]);
+let p4 = new Phone('expiry'); p4.setup();
+s = await openScreen(p4);
+s.page.on('dialog', d => d.accept());
+fs.writeFileSync(p4.settingsPath, JSON.stringify(JSON.parse(py(`import test_bnf_paper_cycle_v1 as t\nprint(json.dumps(t.settings()))`, [p4.dir]))));
+const x0 = p4.cycle(T0);
+const D4 = x0.decision_id;
+fs.rmSync(path.join(p4.dir, 'bnf_raw_capture_v1'), { recursive: true, force: true });           // no executable quote at the deadline
+p4.cycle(DEADLINE);
+check('deadline with no executable quote: exit stays pending (never a made-up price)', p4.overview()[0].status === 'EXIT_PENDING', p4.overview());
+p4.cycle(CLOSE + 1000);
+text = await show(s, p4);
+check('after 15:30 the unexited position awaits the official value; the screen says so and asks for it',
+  p4.overview()[0].status === 'SETTLEMENT_PENDING' && /awaiting the exchange's official final value/.test(text) && /Official settlement value/.test(text), text.slice(0, 500));
+for (let k = 1; k <= 3; k++) p4.cycle(CLOSE + 1000 + k * 300000);                              // delayed publication: nothing booked
+check('delayed publication books nothing', p4.overview()[0].status === 'SETTLEMENT_PENDING' && p4.pending().filter(r => r.kind === 'close').length === 0, p4.pending());
+p4.now = LATE;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, LATE);
+await s.page.fill('#bnfp-settle-val', '64500'); await s.page.fill('#bnfp-settle-ref', 'LABELLED_TEST_NSE_PUBLICATION');
+await s.page.click('#bnf-paper-card >> text=Record');
+const sx = p4.cycle(LATE + 1000);
+check('official value booked on the next poll, once, same position identity', sx.actions[0].action === 'SETTLED' && p4.overview()[0].plan_id === D4 && p4.overview()[0].status === 'CLOSED', sx.actions);
+p4.flush(); p4.cycle(LATE + 2000); p4.flush();
+check('exactly one settlement close row uploaded across polls and flushes', p4.sent.filter(k => k === 'close__' + D4).length === 1, p4.sent);
+step('S12_expiry_settlement', { plan_id: D4, costs_basis: sx.actions[0].close.costs_basis, net_rupees: sx.actions[0].close.net_rupees, sent: p4.sent });
 await s.ctx.close();
 
 await browser.close(); server.close();

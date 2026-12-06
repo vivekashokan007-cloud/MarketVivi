@@ -5646,6 +5646,17 @@ function bnfPaperConfirmClose(planId) {
     renderBnfPaperCard();
 }
 
+function bnfPaperSubmitSettlement(expiry) {
+    const v = parseFloat(document.getElementById('bnfp-settle-val')?.value);
+    const ref = (document.getElementById('bnfp-settle-ref')?.value || '').trim() || 'owner entry';
+    const bridge = nativeBridge();
+    if (!Number.isFinite(v) || v <= 0 || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value.'); return; }
+    if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '? It will be booked once.')) return;
+    const res = safeParseNB(bridge.setBnfPaperSettlementValue(String(expiry), v, ref), null) || {};
+    STATE.bnfPaperLastTap = { decision_id: '', status: res.stored ? 'SETTLEMENT_VALUE_RECORDED' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
+    renderBnfPaperCard();
+}
+
 function bnfPaperSaveSettings() {
     const num = id => { const v = parseFloat(document.getElementById(id)?.value); return Number.isFinite(v) && v >= 0 ? v : null; };
     const rate = num('bnfp-rate');
@@ -5734,13 +5745,22 @@ function renderBnfPaperCard() {
     const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
     const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
     const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}
-        ${/OPEN|PENDING/.test(String(p.status)) ?
+        ${/^(OPEN|EXIT_PENDING)$/.test(String(p.status)) ?
             `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
     const actions = (c.position_actions || []).map(a => `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>`).join('');
     const lr = c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
         `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '';
     let body;
-    if (c.state === 'HOLD' || c.state === 'EXIT') {
+    if (c.state === 'SETTLEMENT') {
+        const pend = (c.position_actions || []).find(a => a.action === 'SETTLEMENT_PENDING') || {};
+        body = `<div style="margin-top:4px;font-weight:600">SETTLEMENT · awaiting the exchange's official final value</div>
+            <div style="font-size:12px;margin-top:2px">${e(pend.mode === 'HOLD_BY_DECISION' ? 'Held to settlement by a verified decision.' : 'The position was not exited before 15:30 and settles at the official value.')}
+            Nothing is booked until the official value is entered; no price is estimated.</div>
+            <div style="font-size:12px;margin-top:6px">Official settlement value (from NSE's publication):
+            <input id="bnfp-settle-val" type="number" step="any" style="width:120px;margin-left:6px">
+            <input id="bnfp-settle-ref" type="text" placeholder="source / reference" style="width:140px;margin-left:6px">
+            <button onclick="bnfPaperSubmitSettlement(${JSON.stringify(String((c.positions || []).find(p => /SETTLEMENT/.test(p.status))?.expiry || '')).replace(/"/g, '&quot;')})" style="margin-left:6px;padding:3px 10px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Record</button></div>`;
+    } else if (c.state === 'HOLD' || c.state === 'EXIT') {
         body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(c.state_reason) : ''}</div>`;
     } else if (c.action === 'ENTER') {
         body = bnfPaperEnterBody(c);
