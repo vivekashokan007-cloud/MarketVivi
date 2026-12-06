@@ -1,0 +1,267 @@
+// Integration trace: the REAL MarketVivi Trade screen (index.html + app.js in headless Chromium) driven through a
+// synchronous local bridge to the REAL Python authority (bnf_paper_entry_v1 / outbox) -- the same entry points
+// Android uses. Network is a labelled fake sink with the same idempotency/immutability the migration enforces.
+// NOT a device test: Android service lifecycle, Chaquopy and the real WebView are not exercised.
+//   BNF_PY_DIR=<Marketapp>/app/src/main/python  node tests/browser/bnf_paper_trace.mjs trace.json
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PY = process.env.BNF_PY_DIR;
+if (!PY) { console.error('set BNF_PY_DIR'); process.exit(2); }
+const OUT = process.argv[2] || 'bnf_paper_trace.json';
+const trace = [];
+let failures = 0;
+const step = (name, data) => { trace.push({ step: name, ...data }); console.log('STEP', name, JSON.stringify(data).slice(0, 220)); };
+const check = (name, ok, detail) => { if (!ok) failures++; trace.push({ check: name, ok: !!ok, detail: ok ? undefined : detail }); console.log(ok ? 'PASS ' : 'FAIL ', name, ok ? '' : JSON.stringify(detail).slice(0, 300)); };
+
+const PRE = `import sys, json\nsys.path.insert(0, ${JSON.stringify(PY)}); sys.path.insert(0, ${JSON.stringify(PY + '/tests')})\na = json.load(sys.stdin)\n`;
+function py(code, args = []) {
+  const r = spawnSync('python3', ['-I', '-c', PRE + code], { input: JSON.stringify(args), encoding: 'utf8', maxBuffer: 1 << 28 });
+  if (r.status !== 0) throw new Error('python failed: ' + r.stderr.slice(-800));
+  return r.stdout.trim().split('\n').pop();
+}
+
+// ---- a "phone": files dir + owner settings + fake cloud sink + clock ---------------------------------------------------
+class Phone {
+  constructor(label) {
+    this.label = label; this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnf_trace_' + label + '_'));
+    this.settingsPath = path.join(this.dir, 'owner_settings.json'); this.now = 0; this.sinkMode = 'ok';
+    this.sink = new Map(); this.sent = [];
+  }
+  settings() { try { return fs.readFileSync(this.settingsPath, 'utf8'); } catch { return '{}'; } }
+  setup(extraPy = '') {
+    py(`from bnf_device_fixture import write_device_files\nimport bnf_paper_entry_v1 as e, test_bnf_paper_cycle_v1 as t\nroot = a[0]\nwrite_device_files(root)\n` +
+       `e.write_artifacts(root, t.SESSION, t.artifacts(), provenance='SYNTHETIC_TEST_ARTIFACTS')\n${extraPy}\nprint('ok')`, [this.dir]);
+  }
+  synth(base, newMs, extra = {}) {
+    py(`from bnf_device_fixture import fixture_records, shifted_quote_records, write_device_files\nwrite_device_files(a[0], shifted_quote_records(fixture_records(), a[1], a[2], **a[3]))\nprint('ok')`,
+       [this.dir, base, newMs, extra]);
+  }
+  cycle(now) { this.now = now; return JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(e.cycle_json(a[0], a[1], a[2]))`, [this.dir, this.settings(), now])); }
+  card() { try { return JSON.parse(fs.readFileSync(path.join(this.dir, 'bnf_paper_card_v1.json'), 'utf8')); } catch { return null; } }
+  overview() { return JSON.parse(py(`import bnf_paper_entry_v1 as e, bnf_decision_plan_v1 as p\nprint(json.dumps(p.plan_overview(e.store_dir(a[0]))))`, [this.dir])); }
+  pending() { return JSON.parse(py(`import bnf_sync_outbox_v1 as o\nprint(o.pending_json(a[0]))`, [this.dir])).rows; }
+  // Mirrors BnfDecisionCoordinator.flushOutbox (JVM-tested separately): ack only after the sink confirms.
+  flush() {
+    let sent = 0, failed = 0;
+    for (const row of this.pending().slice(0, 25)) {
+      if (this.sinkMode !== 'ok') { py(`import bnf_sync_outbox_v1 as o\nprint(o.mark_failed_json(a[0], a[1], a[2], a[3]))`, [this.dir, row.key, 'NETWORK_' + this.sinkMode, this.now]); failed++; break; }
+      const k = `A|${row.decision_id}|${row.kind}`, body = JSON.stringify(row.body);
+      if (this.sink.has(k) && this.sink.get(k) !== body) throw new Error('sink: immutable payload violated ' + k);
+      this.sink.set(k, body); this.sent.push(row.key);
+      py(`import bnf_sync_outbox_v1 as o\nprint(o.ack_json(a[0], a[1]))`, [this.dir, row.key]); sent++;
+    }
+    return { sent, failed, remaining: this.pending().length };
+  }
+  bridge(method, args) {
+    switch (method) {
+      case 'getBnfPaperCard': return fs.existsSync(path.join(this.dir, 'bnf_paper_card_v1.json')) ? fs.readFileSync(path.join(this.dir, 'bnf_paper_card_v1.json'), 'utf8') : 'null';
+      case 'getBnfPaperSettings': return this.settings();
+      case 'setBnfPaperSettings': JSON.parse(args[0]); fs.writeFileSync(this.settingsPath, args[0]); return true;
+      case 'requestBnfPaperAdmission': {
+        const out = py(`import bnf_paper_entry_v1 as e\nprint(e.admit_request_json(a[0], a[1], json.dumps({'decision_id': a[2], 'legs_signature': a[3]}), a[4]))`,
+          [this.dir, this.settings(), args[0], args[1], this.now]);
+        this.flush();                                           // the coordinator flushes the outbox after a tap
+        return out;
+      }
+      default: return 'null';
+    }
+  }
+}
+
+// ---- the sync bridge server (one phone at a time) ----------------------------------------------------------------------------
+let active = null;
+const server = http.createServer((req, res) => {
+  const h = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Content-Type': 'text/plain' };
+  if (req.method === 'OPTIONS') { res.writeHead(204, h); return res.end(); }
+  let b = ''; req.on('data', d => b += d); req.on('end', () => {
+    try { const { method, args } = JSON.parse(b); const r = active.bridge(method, args); res.writeHead(200, h); res.end(typeof r === 'string' ? r : JSON.stringify(r)); }
+    catch (e) { res.writeHead(500, h); res.end(String(e)); }
+  });
+});
+await new Promise(r => server.listen(0, '127.0.0.1', r));
+const PORT = server.address().port;
+
+const browser = await chromium.launch();
+async function openScreen(phone) {
+  active = phone;
+  const ctx = await browser.newContext({ viewport: { width: 420, height: 900 } });
+  const page = await ctx.newPage();
+  await page.addInitScript(({ port }) => {
+    window.__nowMs = Date.now(); Date.now = () => window.__nowMs;
+    window.AndroidBridge = new Proxy({}, { get: (_, m) => (...args) => {
+      const x = new XMLHttpRequest(); x.open('POST', `http://127.0.0.1:${port}/`, false);
+      x.send(JSON.stringify({ method: m, args })); return x.status === 200 ? x.responseText : 'null';
+    } });
+    window.NativeBridge = window.AndroidBridge;
+  }, { port: PORT });
+  const errors = []; page.on('pageerror', e => { if (!/ServiceWorker/.test(String(e))) errors.push(String(e)); });
+  await page.goto('file://' + path.resolve(HERE, '..', '..', 'index.html'));
+  await page.waitForFunction(() => typeof renderBnfPaperCard === 'function');
+  return { ctx, page, errors };
+}
+async function show(s, phone) {
+  await s.page.evaluate(ms => { window.__nowMs = ms; switchTab('strategies'); renderBnfPaperCard(); }, phone.now);
+  return await s.page.innerText('#bnf-paper-card');
+}
+
+// ================================ scenario 1: call, tap, hold past the outlook, restart, interrupted upload, exit ============
+const T0 = Number(py(`from bnf_cp2_testlib import T0\nprint(T0)`));
+const T1 = Number(py(`from bnf_cp2_testlib import T1\nprint(T1)`));
+const STEP = 300000;
+const ist = ms => new Date(ms + 330 * 60000).toISOString().replace('T', ' ').slice(0, 19) + ' IST';
+
+let p1 = new Phone('call'); p1.setup();
+let s = await openScreen(p1);
+p1.cycle(T0);
+let text = await show(s, p1);
+check('S1 no owner settings: WAIT shows its binding reason on the Trade screen', /WAIT/.test(text) && /Binding reason/.test(text) && /discount rate/i.test(text), text.slice(0, 400));
+step('S1_wait', { now: ist(T0), card_state: p1.card().state, binding: p1.card().binding_reason });
+
+// owner enters limits through the screen's own form
+await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s.page.fill('#bnfp-rate', '0'); await s.page.fill('#bnfp-rate-prov', 'SYNTHETIC_ZERO_RATE_TEST');
+await s.page.fill('#bnfp-cap', '500000'); await s.page.fill('#bnfp-loss', '20000');
+await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
+await s.page.click('#bnf-paper-card >> text=Save');
+const saved = JSON.parse(p1.settings());
+check('owner form saved rate, provenance and the four limits through the bridge', saved.rate === 0 && saved.budgets && saved.budgets.max_loss_budget_rupees === 20000, saved);
+// the app's other inputs (exposure, funds) arrive from their own sources, not this form: labelled here
+fs.writeFileSync(p1.settingsPath, JSON.stringify({ ...saved, external_open_risk_rupees: 0, external_open_risk_source: 'LABELLED_TEST_NO_OPEN_MANUAL_PAPER',
+  strikes_each_side: 4, auto_admit_paper_entries: false }));
+
+const r0 = p1.cycle(T0 + 5000);
+const D = r0.decision_id, sig = p1.card().legs_signature;
+text = await show(s, p1);
+check('ENTER card on the ordinary Trade screen shows entry price, exit range, net rupees, stop, target and exact legs',
+  /Enter LONG CE/.test(text) && /Executable entry/.test(text) && /Expected after costs/.test(text) && /Stop/.test(text) && /Target/.test(text) && /64300/.test(text), text.slice(0, 600));
+step('S2_enter', { now: ist(T0 + 5000), decision_id: D, legs_signature: sig, legs: p1.card().legs });
+
+p1.now = T0 + 6000;
+p1.sinkMode = 'DOWN';                                      // the network drops exactly when the tap uploads
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p1.now);
+await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
+text = await s.page.innerText('#bnf-paper-card');
+let ov = p1.overview();
+check('tap admitted exactly the shown decision: position id == decision id', ov.length === 1 && ov[0].plan_id === D, ov);
+check('screen now shows HOLD', /HOLD/.test(text), text.slice(0, 300));
+step('S3_admitted', { now: ist(p1.now), decision_id: D, plan_id: ov[0].plan_id, status: ov[0].status });
+
+// interrupted upload: the flush after the tap failed -> rows stay queued
+let f = { remaining: p1.pending().length };
+check('interrupted upload: rows stay queued with attempts recorded, nothing acked', f.remaining >= 2 && p1.pending()[0].attempts >= 1 && p1.sent.length === 0, { f, sent: p1.sent });
+step('S4_upload_interrupted', { pending_keys: p1.pending().map(r => r.key), attempts: p1.pending().map(r => r.attempts) });
+
+// restart: the WebView and the app process die; state lives on disk
+await s.ctx.close();
+s = await openScreen(p1);
+text = await show(s, p1);
+check('after restart the same position is still HOLD with the same identity', /HOLD/.test(text) && p1.overview()[0].plan_id === D, text.slice(0, 300));
+p1.sinkMode = 'ok';
+f = p1.flush();
+const keysSent = p1.sent.filter(k => k.endsWith(D));
+check('retry after restart sends each row once; exactly one admission', f.sent >= 2 && keysSent.filter(k => k.startsWith('admission__')).length === 1, { f, keysSent });
+f = p1.flush();
+check('a further flush sends nothing (acked rows are gone)', f.sent === 0 && f.remaining === 0, f);
+step('S5_restart_retry', { sent_keys: p1.sent });
+
+// hold beyond the original outlook (15:05:31 is the 60-minute outlook; real 15:05:31 broker quotes)
+p1.cycle(T1 + STEP);                                                     // first, a tick just after the outlook with stale quotes -> still HOLD
+text = await show(s, p1);
+check('HOLD continues beyond the original outlook (reassessment, not a forced exit)', /HOLD/.test(text) && p1.overview()[0].status === 'OPEN', p1.overview());
+step('S6_hold_beyond_outlook', { now: ist(T1 + STEP), status: p1.overview()[0].status, plan_id: D });
+
+// managed exit on target: SYNTHETIC favourable move on the held contract
+const fills = JSON.parse(py(`import bnf_paper_entry_v1 as e, bnf_decision_plan_v1 as p\nprint(json.dumps(p._read(e.store_dir(a[0]))['plans'][0]['admission']['fills']))`, [p1.dir]));
+const move = Object.fromEntries(fills.map(x => [x.instrument_key, 400.0]));
+p1.synth(T0, T1 + 2 * STEP, { points_by_key: move });
+const rx = p1.cycle(T1 + 2 * STEP);
+ov = p1.overview();
+check('managed exit closed the position once', ov[0].status === 'CLOSED' && ov[0].close && rx.actions[0].close.status === 'CLOSED', { ov, a: rx.actions });
+f = p1.flush();
+const closes = p1.sent.filter(k => k === 'close__' + D);
+check('exactly one close row uploaded; decision/admission/close share one identity', closes.length === 1 && new Set(p1.sent.filter(k => k.endsWith(D) && !k.startsWith('decision')).map(k => k.split('__')[1])).size === 1, p1.sent);
+text = await show(s, p1);
+step('S7_closed', { now: ist(T1 + 2 * STEP), plan_id: D, close_id: ov[0].close && ov[0].close.close_id, sent: p1.sent });
+check('screen shows no uncaught page errors', s.errors.length === 0, s.errors);
+await s.ctx.close();
+
+// ================================ scenario 2: hedged two-leg position; exit pending while one leg has no executable quote ====
+let p2 = new Phone('spread'); p2.setup();
+s = await openScreen(p2);
+const vert = JSON.parse(py(`import bnf_paper_entry_v1 as e, test_bnf_paper_cycle_v1 as t\nfrom bnf_cp2_testlib import T0, SYNTHETIC_BUDGETS\n` +
+  `cands = e.poll(a[0], t.settings(), T0)['candidates']\n` +
+  `margin = {c['candidate_id']: {'required_margin_rupees': 40000.0, 'as_of_ms': T0, 'includes_debit': False} for c in cands if c['kind'] in ('BULL_CALL','BEAR_PUT','BULL_PUT','BEAR_CALL')}\n` +
+  `b = dict(SYNTHETIC_BUDGETS, max_worst_case_loss_rupees=12000.0, settings_source='SYNTHETIC_TEST_SETTINGS')\n` +
+  `print(json.dumps(dict(t.settings(auto_admit_paper_entries=False), margin_evidence=margin, budgets=b)))`, [p2.dir]));
+fs.writeFileSync(p2.settingsPath, JSON.stringify(vert));
+const q0 = p2.cycle(T0);
+const D2 = q0.decision_id, sig2 = p2.card().legs_signature;
+text = await show(s, p2);
+check('hedged ENTER card lists BOTH legs', p2.card().legs.length === 2 && /Enter (BULL|BEAR)/.test(text), { legs: p2.card().legs });
+p2.now = T0 + 1000;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p2.now);
+await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
+ov = p2.overview();
+check('hedged tap admitted both legs under the shown decision id', ov.length === 1 && ov[0].plan_id === D2 && ov[0].instrument_keys.length === 2, ov);
+step('S8_hedged_admitted', { decision_id: D2, plan_id: ov[0].plan_id, legs: ov[0].instrument_keys });
+const legs2 = ov[0].instrument_keys;
+const fills2 = JSON.parse(py(`import bnf_paper_entry_v1 as e, bnf_decision_plan_v1 as p\nprint(json.dumps(p._read(e.store_dir(a[0]))['plans'][0]['admission']['fills']))`, [p2.dir]));
+const move2 = Object.fromEntries(fills2.map(x => [x.instrument_key, x.side === 'LONG' ? 150.0 : -150.0]));
+const withExits = enabled => fs.writeFileSync(p2.settingsPath, JSON.stringify({ ...vert, unattended_exits_enabled: enabled }));
+withExits(false);                                                                       // owner has unattended exits OFF for tick 1
+p2.synth(T0, T0 + STEP, { points_by_key: move2 });
+const e0 = p2.cycle(T0 + STEP);
+check('target breached on both legs with exits OFF -> a durable pending exit, nothing closed', p2.overview()[0].status === 'EXIT_PENDING', { a: e0.actions });
+withExits(true);                                                                        // exits ON, but ONE leg has no executable quote
+p2.synth(T0, T0 + 2 * STEP, { points_by_key: move2, drop_keys: [legs2[1]] });
+const e1 = p2.cycle(T0 + 2 * STEP);
+ov = p2.overview();
+check('exit stays PENDING while one leg lacks an executable quote (never a one-leg close)', ov[0].status === 'EXIT_PENDING' && ov[0].close === null, { ov, a: e1.actions });
+text = await show(s, p2);
+check('screen shows the exit as pending, same position id', /EXIT/.test(text) && ov[0].plan_id === D2, text.slice(0, 300));
+step('S9_exit_pending', { now: ist(T0 + 2 * STEP), status: ov[0].status, plan_id: D2, missing_leg: legs2[1] });
+p2.synth(T0, T0 + 3 * STEP, { points_by_key: move2 });                               // both legs quoted again
+const e2 = p2.cycle(T0 + 3 * STEP);
+ov = p2.overview();
+check('closes ONCE, both legs, when both can fill', ov[0].status === 'CLOSED' && Object.keys(ov[0].close.exit_prices).length === 2, { ov, a: e2.actions });
+p2.flush();
+check('hedged: one admission and one close uploaded under the same identity',
+  p2.sent.filter(k => k === 'admission__' + D2).length === 1 && p2.sent.filter(k => k === 'close__' + D2).length === 1, p2.sent);
+step('S10_hedged_closed', { plan_id: D2, close_id: ov[0].close.close_id, sent: p2.sent });
+await s.ctx.close();
+
+// ================================ scenario 3: tap on a call; the next poll recommends something else =========================
+let p3 = new Phone('changed'); p3.setup();
+s = await openScreen(p3);
+fs.writeFileSync(p3.settingsPath, JSON.stringify(JSON.parse(py(`import test_bnf_paper_cycle_v1 as t\nprint(json.dumps(t.settings(auto_admit_paper_entries=False)))`, [p3.dir]))));
+p3.cycle(T0);
+const D3 = p3.card().decision_id;
+await show(s, p3);
+fs.rmSync(path.join(p3.dir, 'bnf_raw_capture_v1'), { recursive: true, force: true });        // quotes unavailable at the tap
+p3.now = T0 + 30000;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p3.now);
+await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
+let led = JSON.parse(py(`import bnf_admit_request_v1 as r\nprint(json.dumps(r.get(a[0], a[1])))`, [p3.dir, D3]));
+check('tap with no executable quotes stays PENDING (nothing opened)', led.status === 'PENDING' && p3.overview().length === 0, led);
+p3.setup(`import bnf_scenario_engine_v1 as se\nfrom bnf_cp2_testlib import synthetic_artifact\nBEAR=[(-0.010,0.004)]*52+[(0.002,-0.002)]*12\n` +
+  `e.write_artifacts(root, t.SESSION, {t.EXPIRY: {'60m': synthetic_artifact(se, BEAR, horizon='60m')}}, provenance='SYNTHETIC_TEST_ARTIFACTS')`);
+p3.cycle(T0 + 60000);                                                                   // quotes back; the forecast turned bearish: a different trade
+led = JSON.parse(py(`import bnf_admit_request_v1 as r\nprint(json.dumps(r.get(a[0], a[1])))`, [p3.dir, D3]));
+text = await show(s, p3);
+check('the changed recommendation expired the tap; neither the call nor the new trade opened', led.status === 'EXPIRED_TRADE_CHANGED' && p3.overview().length === 0, { led, ov: p3.overview() });
+check('screen shows the updated recommendation and the expiry notice', /Last admit request: EXPIRED_TRADE_CHANGED/.test(text) && /Enter LONG PE/.test(text), text.slice(0, 500));
+step('S11_changed_recommendation', { tapped_decision: D3, ledger_status: led.status, new_card: p3.card().structure, positions: p3.overview().length });
+await s.ctx.close();
+
+await browser.close(); server.close();
+fs.writeFileSync(OUT, JSON.stringify({ generated_for: 'BNF Paper N2 integration trace', inputs: 'REAL Dec-4 broker captures; SYNTHETIC forecast artifacts, rate, limits, moves (labelled)', trace }, null, 1));
+console.log(failures ? `${failures} FAILED` : 'ALL PASSED'); process.exit(failures ? 1 : 0);

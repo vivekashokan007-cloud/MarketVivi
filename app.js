@@ -5628,12 +5628,15 @@ function bnfPaperSetSetting(patch) {
     return !!bridge.setBnfPaperSettings(JSON.stringify(Object.assign({}, cur, patch)));
 }
 
-// One-shot tap: a 6-minute admit window (epoch ms), consumed or expired by the next poll. Never a sticky switch.
-function bnfPaperAdmitTap() {
-    if (!bnfPaperSetSetting({ admit_now: Date.now() + 6 * 60 * 1000 })) {
-        alert('Could not send the admit request to the app.');
-        return;
-    }
+// The tap names the EXACT decision and legs shown (decision_id + legs_signature). The app consumes it once, durably, and
+// re-validates fresh quotes, affordability, risk and margin at admission; a changed recommendation expires the request.
+function bnfPaperAdmitTap(decisionId, legsSignature) {
+    const bridge = nativeBridge();
+    if (!bridge || typeof bridge.requestBnfPaperAdmission !== 'function') { alert('Paper admission is not available in this build.'); return; }
+    let res = null;
+    try { res = safeParseNB(bridge.requestBnfPaperAdmission(String(decisionId), String(legsSignature)), null); } catch (e) { res = null; }
+    const r = res && res.request ? res.request : { status: 'ERROR', reason: 'NO_RESPONSE' };
+    STATE.bnfPaperLastTap = { decision_id: String(decisionId), status: r.status, reason: r.reason || null };
     renderBnfPaperCard();
 }
 
@@ -5643,37 +5646,112 @@ function bnfPaperConfirmClose(planId) {
     renderBnfPaperCard();
 }
 
+function bnfPaperSaveSettings() {
+    const num = id => { const v = parseFloat(document.getElementById(id)?.value); return Number.isFinite(v) && v >= 0 ? v : null; };
+    const rate = num('bnfp-rate');
+    const prov = (document.getElementById('bnfp-rate-prov')?.value || '').trim();
+    const budgets = {
+        max_per_trade_capital_rupees: num('bnfp-cap'), max_loss_budget_rupees: num('bnfp-loss'),
+        max_worst_case_loss_rupees: num('bnfp-worst'), portfolio_max_loss_rupees: num('bnfp-port'),
+        settings_source: 'OWNER_ENTERED_' + new Date().toISOString().slice(0, 10)
+    };
+    const patch = { auto_admit_paper_entries: !!document.getElementById('bnfp-auto')?.checked };
+    if (rate !== null && prov) { patch.rate = rate / 100; patch.rate_provenance = prov; }
+    if (Object.values(budgets).slice(0, 4).every(v => v !== null)) patch.budgets = budgets;
+    bnfPaperSetSetting(patch);
+    renderBnfPaperCard();
+}
+
+function bnfPaperSettingsForm() {
+    const cur = readNativeJson('getBnfPaperSettings', {}) || {};
+    const b = cur.budgets || {};
+    const f = (id, label, v) => `<label style="font-size:11px;display:block;margin-top:4px">${label}
+        <input id="${id}" type="number" min="0" step="any" value="${v == null ? '' : escapeHtml(String(v))}" style="width:130px;margin-left:6px"></label>`;
+    return `<details style="margin-top:8px"><summary style="font-size:12px;cursor:pointer">Paper limits and inputs (owner settings)</summary>
+        ${f('bnfp-rate', 'Discount rate % p.a.', cur.rate == null ? '' : cur.rate * 100)}
+        <label style="font-size:11px;display:block;margin-top:4px">Rate source/date
+            <input id="bnfp-rate-prov" type="text" value="${escapeHtml(String(cur.rate_provenance || ''))}" placeholder="e.g. RBI 91d T-bill 2026-12-05" style="width:200px;margin-left:6px"></label>
+        ${f('bnfp-cap', 'Max capital per trade ₹', b.max_per_trade_capital_rupees)}
+        ${f('bnfp-loss', 'Max planned loss ₹', b.max_loss_budget_rupees)}
+        ${f('bnfp-worst', 'Max worst-case loss ₹', b.max_worst_case_loss_rupees)}
+        ${f('bnfp-port', 'Portfolio max loss ₹', b.portfolio_max_loss_rupees)}
+        <label style="font-size:11px;display:block;margin-top:6px"><input id="bnfp-auto" type="checkbox" ${cur.auto_admit_paper_entries ? 'checked' : ''}> Auto-admit recommendations (Paper only)</label>
+        <button onclick="bnfPaperSaveSettings()" style="margin-top:6px;padding:4px 12px;font-size:12px;border:1px solid var(--border);background:transparent;border-radius:6px">Save</button>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Nothing is assumed: a blank limit keeps the card on WAIT and says which one.</div></details>`;
+}
+
+const BNF_INPUT_LABELS = {
+    broker_captures: 'Broker quotes & chain', forecast_artifacts: 'Forecast artifact', discount_rate: 'Discount rate',
+    loss_limits: 'Loss limits', available_funds: 'Available funds', existing_paper_exposure: 'Existing Paper exposure',
+    hedged_margin: 'Hedged margin quote'
+};
+
+function bnfPaperInputsTable(inputs) {
+    if (!inputs) return '';
+    const e = escapeHtml;
+    const rows = Object.keys(inputs).map(k => {
+        const v = inputs[k] || {};
+        const ok = v.status === 'OK';
+        return `<tr><td style="padding:1px 8px 1px 0">${e(BNF_INPUT_LABELS[k] || k)}</td>
+            <td style="color:${ok ? '#16a34a' : '#f59e0b'}">${e(String(v.status || '—'))}</td></tr>`;
+    }).join('');
+    return `<details style="margin-top:6px"><summary style="font-size:11px;cursor:pointer">Inputs behind this card</summary>
+        <table style="font-size:11px;margin-top:4px">${rows}</table></details>`;
+}
+
+function bnfPaperEnterBody(c) {
+    const e = escapeHtml;
+    const p = c.projection || {};
+    const n = p.net_rupees_after_costs || {};
+    const legs = (c.legs_detail || []).map(l => `<tr>
+        <td>${e(l.side)} ${e(String(l.strike))} ${e(l.option_type)}</td>
+        <td>${bnfPaperPx(l.executable_entry_px)} <span style="color:var(--text-muted)">(${e(l.entry_basis)})</span></td>
+        <td>${bnfPaperPx(l.exit_p10_px)} – ${bnfPaperPx(l.exit_p90_px)} <span style="color:var(--text-muted)">med ${bnfPaperPx(l.exit_p50_px)}</span></td></tr>`).join('');
+    const adm = c.admission || {};
+    const expired = Number.isFinite(c.admit_valid_until_ms) && Date.now() > c.admit_valid_until_ms;
+    const canTap = adm.status === 'NOT_REQUESTED' && c.state === 'ENTER' && !expired;
+    const lr = STATE.bnfPaperLastTap && STATE.bnfPaperLastTap.decision_id === c.decision_id ? STATE.bnfPaperLastTap : null;
+    const tapMsg = lr ? `<div style="font-size:12px;margin-top:4px;color:#0ea5e9">Your request: ${e(lr.status)}${lr.reason ? ' · ' + e(lr.reason) : ''}</div>` : '';
+    return `<div style="margin-top:4px;font-weight:600">Enter ${e(String(c.structure || '').replace('_', ' '))} · exp ${e(String(c.exit_by_ist || '').slice(0, 10))} · ${e(String(c.units || ''))} units</div>
+        <table style="font-size:12px;margin-top:4px;border-collapse:collapse"><tr style="color:var(--text-muted)"><td>Leg</td><td>Executable entry</td><td>Forecast exit premium (p10–p90)</td></tr>${legs}</table>
+        <div style="font-size:12px;margin-top:4px">Supported until ${e(p.supported_until_ist || '')} (${e(p.horizon || '')}; reassessed, not a forced exit)</div>
+        <div style="font-size:12px">Expected after costs: <b>${bnfPaperRupees(n.mean)}</b> · p10 ${bnfPaperRupees(n.p10)} · p90 ${bnfPaperRupees(n.p90)} · P(profit) ${Number.isFinite(n.prob_positive) ? Math.round(n.prob_positive * 100) + '%' : '—'} · LCB ${bnfPaperRupees(n.lcb)}</div>
+        <div style="font-size:12px">Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Stop ${bnfPaperRupees(p.stop_rupees)} · Target ${bnfPaperRupees(p.target_rupees)} · Worst case ${bnfPaperRupees(c.max_loss_rupees)}</div>
+        <div style="font-size:11px;color:var(--text-muted)">Hard exit by ${e(c.exit_by_ist || '')} · ${e(c.forecast_clock_authorization || '')}</div>
+        <div style="font-size:12px;margin-top:4px">Admission: ${e(adm.status || '—')}${adm.reason ? ' · ' + e(adm.reason) : ''}${expired ? ' · this recommendation has expired; wait for the next update' : ''}</div>
+        ${tapMsg}
+        ${canTap ? `<button onclick="bnfPaperAdmitTap(${JSON.stringify(String(c.decision_id)).replace(/"/g, '&quot;')}, ${JSON.stringify(String(c.legs_signature)).replace(/"/g, '&quot;')})" style="margin-top:8px;padding:6px 14px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Paper admit exactly this trade (re-checks fresh quotes, funds, risk, margin)</button>` : ''}`;
+}
+
+function bnfPaperPx(v) { const n = Number(v); return Number.isFinite(n) ? n.toFixed(2) : '—'; }
+
 function renderBnfPaperCard() {
     const el = document.getElementById('bnf-paper-card');
     if (!el) return;
     const c = bnfPaperCardView();
-    if (!c) { el.innerHTML = ''; return; }
+    if (!c) { el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px"><div style="font-size:11px;font-weight:700;color:#0ea5e9">BANK NIFTY · PAPER ONLY</div><div style="font-size:12px;margin-top:4px">Waiting for the first poll…</div>${bnfPaperSettingsForm()}</div>`; return; }
     const e = escapeHtml;
     const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
     const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
-    const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')}
-        ${['OPEN', 'EXIT_PENDING', 'OPENED', 'ENTERED'].includes(p.status) || /OPEN|PENDING/.test(String(p.status)) ?
+    const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}
+        ${/OPEN|PENDING/.test(String(p.status)) ?
             `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
     const actions = (c.position_actions || []).map(a => `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>`).join('');
+    const lr = c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
+        `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '';
     let body;
-    if (c.action === 'ENTER' && c.state !== 'HOLD' && c.state !== 'EXIT') {
-        const adm = c.admission || {};
-        const canTap = adm.status === 'NOT_REQUESTED';
-        body = `<div style="margin-top:4px;font-weight:600">Enter ${e(c.structure || '')} · exp ${e(c.exit_by_ist ? String(c.exit_by_ist).slice(0, 10) : '')}</div>
-            <div style="font-size:12px">${(c.legs || []).map(l => e(l)).join('<br>')}</div>
-            <div style="font-size:12px;margin-top:4px">Capital ${bnfPaperRupees(c.capital_rupees)} · worst case ${bnfPaperRupees(c.max_loss_rupees)} · stop ${bnfPaperRupees(c.stop_rupees)} · target ${bnfPaperRupees(c.target_rupees)}</div>
-            <div style="font-size:11px;color:var(--text-muted)">Outlook review ${e(c.initial_outlook_ist || '')} (a reassessment, not a forced exit) · exit by ${e(c.exit_by_ist || '')}</div>
-            <div style="font-size:11px;color:var(--text-muted)">${e(c.forecast_clock_authorization || '')}</div>
-            <div style="font-size:12px;margin-top:4px">Admission: ${e(adm.status || '—')}${adm.reason ? ' · ' + e(adm.reason) : ''}</div>
-            ${canTap ? `<button onclick="bnfPaperAdmitTap()" style="margin-top:8px;padding:6px 14px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Paper admit (needs fresh two-leg quotes)</button>` : ''}`;
-    } else if (c.state === 'HOLD' || c.state === 'EXIT') {
+    if (c.state === 'HOLD' || c.state === 'EXIT') {
         body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(c.state_reason) : ''}</div>`;
+    } else if (c.action === 'ENTER') {
+        body = bnfPaperEnterBody(c);
     } else {
+        const br = c.binding_reason;
         const why = (c.why || []).map(w => `<li>${e(w)}</li>`).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
+            ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${positions}${actions}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${lr}${positions}${actions}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
