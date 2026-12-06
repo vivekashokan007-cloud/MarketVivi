@@ -5606,6 +5606,76 @@ function ev12CapitalAvailable() {
     return Math.max(0, Number(C.CAPITAL) - used);
 }
 
+// ═══════════════════════════════════════════════════════════════
+// BNF Paper card. Read-only view of the ONE decision the Android poll authority wrote (getBnfPaperCard).
+// The PWA computes nothing here: no forecast, no price, no fill. Taps only write owner settings via the bridge.
+// ═══════════════════════════════════════════════════════════════
+function bnfPaperCardView() {
+    const card = readNativeJson('getBnfPaperCard', null);
+    return card && typeof card === 'object' && card.decision_id ? card : null;
+}
+
+function bnfPaperRupees(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? '₹' + Math.round(n).toLocaleString('en-IN') : '—';
+}
+
+function bnfPaperSetSetting(patch) {
+    const bridge = nativeBridge();
+    if (!bridge || typeof bridge.setBnfPaperSettings !== 'function') return false;
+    let cur = {};
+    try { cur = safeParseNB(bridge.getBnfPaperSettings ? bridge.getBnfPaperSettings() : '{}', {}) || {}; } catch (e) { cur = {}; }
+    return !!bridge.setBnfPaperSettings(JSON.stringify(Object.assign({}, cur, patch)));
+}
+
+// One-shot tap: a 6-minute admit window (epoch ms), consumed or expired by the next poll. Never a sticky switch.
+function bnfPaperAdmitTap() {
+    if (!bnfPaperSetSetting({ admit_now: Date.now() + 6 * 60 * 1000 })) {
+        alert('Could not send the admit request to the app.');
+        return;
+    }
+    renderBnfPaperCard();
+}
+
+function bnfPaperConfirmClose(planId) {
+    if (!planId || !confirm('Close this Paper position now? Both legs close together on fresh quotes.')) return;
+    bnfPaperSetSetting({ confirm_close_plan_id: planId });
+    renderBnfPaperCard();
+}
+
+function renderBnfPaperCard() {
+    const el = document.getElementById('bnf-paper-card');
+    if (!el) return;
+    const c = bnfPaperCardView();
+    if (!c) { el.innerHTML = ''; return; }
+    const e = escapeHtml;
+    const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
+    const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
+    const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')}
+        ${['OPEN', 'EXIT_PENDING', 'OPENED', 'ENTERED'].includes(p.status) || /OPEN|PENDING/.test(String(p.status)) ?
+            `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
+    const actions = (c.position_actions || []).map(a => `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>`).join('');
+    let body;
+    if (c.action === 'ENTER' && c.state !== 'HOLD' && c.state !== 'EXIT') {
+        const adm = c.admission || {};
+        const canTap = adm.status === 'NOT_REQUESTED';
+        body = `<div style="margin-top:4px;font-weight:600">Enter ${e(c.structure || '')} · exp ${e(c.exit_by_ist ? String(c.exit_by_ist).slice(0, 10) : '')}</div>
+            <div style="font-size:12px">${(c.legs || []).map(l => e(l)).join('<br>')}</div>
+            <div style="font-size:12px;margin-top:4px">Capital ${bnfPaperRupees(c.capital_rupees)} · worst case ${bnfPaperRupees(c.max_loss_rupees)} · stop ${bnfPaperRupees(c.stop_rupees)} · target ${bnfPaperRupees(c.target_rupees)}</div>
+            <div style="font-size:11px;color:var(--text-muted)">Outlook review ${e(c.initial_outlook_ist || '')} (a reassessment, not a forced exit) · exit by ${e(c.exit_by_ist || '')}</div>
+            <div style="font-size:11px;color:var(--text-muted)">${e(c.forecast_clock_authorization || '')}</div>
+            <div style="font-size:12px;margin-top:4px">Admission: ${e(adm.status || '—')}${adm.reason ? ' · ' + e(adm.reason) : ''}</div>
+            ${canTap ? `<button onclick="bnfPaperAdmitTap()" style="margin-top:8px;padding:6px 14px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Paper admit (needs fresh two-leg quotes)</button>` : ''}`;
+    } else if (c.state === 'HOLD' || c.state === 'EXIT') {
+        body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(c.state_reason) : ''}</div>`;
+    } else {
+        const why = (c.why || []).map(w => `<li>${e(w)}</li>`).join('');
+        body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
+            <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
+    }
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${positions}${actions}</div>`;
+}
+
 function renderEvExperiment() {
     const el = document.getElementById('ev12-card');
     if (!el) return;
@@ -7556,6 +7626,7 @@ function renderAll(snapshot = null) {
         }
         if (snap.latestPoll && Object.keys(snap.latestPoll).length) STATE.live = snap.latestPoll;
         refreshBrainData(snap);  // F.2: keep bd fresh for all render functions
+        try { renderBnfPaperCard(); } catch (e) { console.warn('[BNF-PAPER] card render failed:', e?.message || e); }
         try { renderEvExperiment(); applyRuleBFills(); } catch (e) { console.warn('[EV12] render failed:', e?.message || e); }
         try { renderEvControl(); } catch (e) { console.warn('[EV12] control render failed:', e?.message || e); }
         try { renderResearchCollector(); } catch (e) { console.warn('[M0] research render failed:', e?.message || e); }
