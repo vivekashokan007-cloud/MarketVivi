@@ -33,7 +33,7 @@ function py(code, args = []) {
 class Phone {
   constructor(label) {
     this.label = label; this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnf_trace_' + label + '_'));
-    this.settingsPath = path.join(this.dir, 'owner_settings.json'); this.now = 0; this.sinkMode = 'ok';
+    this.settingsPath = path.join(this.dir, 'owner_settings.json'); this.now = 0; this.sinkMode = 'ok'; this.deferred = []; this.quoteOpts = {}; this.refreshes = 0;
     this.sink = new Map(); this.sent = [];
   }
   settings() { try { return fs.readFileSync(this.settingsPath, 'utf8'); } catch { return '{}'; } }
@@ -61,15 +61,39 @@ class Phone {
     }
     return { sent, failed, remaining: this.pending().length };
   }
+  // TEST STAND-IN for BnfPaperAndroidWiring.refreshQuotes: the broker fetch is replaced by the real captures re-timed to `now`.
+  refreshQuotes() {
+    if (this.refreshFails) return;                                // broker unreachable: nothing fresh is stored
+    py(`from bnf_cp2_testlib import T0\nfrom bnf_device_fixture import fixture_records, shifted_quote_records, write_device_files\n` +
+       `write_device_files(a[0], shifted_quote_records(fixture_records(), T0, a[1], **a[2]))\nprint('ok')`, [this.dir, this.now, this.quoteOpts]);
+    this.refreshes++;
+  }
+  // The background worker: runs what the bridge queued, AFTER the bridge call returned (the UI never waited for it).
+  drain() { while (this.deferred.length) this.deferred.shift()(); }
+  processAdmission(did) {
+    this.refreshQuotes();
+    py(`import bnf_paper_entry_v1 as e\nprint(e.admit_process_json(a[0], a[1], a[2], a[3]))`, [this.dir, this.settings(), did, this.now]);
+    this.flush();
+  }
+  processClose(pid) {
+    this.refreshQuotes();
+    py(`import bnf_paper_entry_v1 as e\nprint(e.request_close_json(a[0], a[1], a[2], a[3]))`, [this.dir, this.settings(), pid, this.now]);
+    this.flush();
+  }
   bridge(method, args) {
     switch (method) {
       case 'getBnfPaperCard': return fs.existsSync(path.join(this.dir, 'bnf_paper_card_v1.json')) ? fs.readFileSync(path.join(this.dir, 'bnf_paper_card_v1.json'), 'utf8') : 'null';
       case 'getBnfPaperSettings': return this.settings();
       case 'setBnfPaperSettings': JSON.parse(args[0]); fs.writeFileSync(this.settingsPath, args[0]); return true;
-      case 'requestBnfPaperAdmission': {
-        const out = py(`import bnf_paper_entry_v1 as e\nprint(e.admit_request_json(a[0], a[1], json.dumps({'decision_id': a[2], 'legs_signature': a[3]}), a[4]))`,
-          [this.dir, this.settings(), args[0], args[1], this.now]);
-        this.flush();                                           // the coordinator flushes the outbox after a tap
+      case 'requestBnfPaperAdmission': {                         // returns at once: durable PENDING; the worker does the rest
+        const out = py(`import bnf_paper_entry_v1 as e\nprint(e.admit_register_json(a[0], json.dumps({'decision_id': a[1], 'legs_signature': a[2]}), a[3]))`,
+          [this.dir, args[0], args[1], this.now]);
+        this.deferred.push(() => this.processAdmission(args[0]));
+        return out;
+      }
+      case 'requestBnfPaperClose': {
+        const out = py(`import bnf_paper_entry_v1 as e\nprint(e.close_register_json(a[0], a[1], a[2]))`, [this.dir, args[0], this.now]);
+        this.deferred.push(() => this.processClose(args[0]));
         return out;
       }
       case 'setBnfPaperSettlementValue':                          // mirrors BnfDecisionCoordinator.recordSettlementValue
@@ -131,12 +155,27 @@ step('S1_wait', { now: ist(T0), card_state: p1.card().state, binding: p1.card().
 
 // owner enters limits through the screen's own form
 await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
-await s.page.fill('#bnfp-rate', '0'); await s.page.fill('#bnfp-rate-prov', 'SYNTHETIC_ZERO_RATE_TEST');
-await s.page.fill('#bnfp-cap', '500000'); await s.page.fill('#bnfp-loss', '20000');
-await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
+// 1) a partial / invalid save is explicit: field-level error, nothing half-saved, and a list of what is still missing
+await s.page.fill('#bnfp-cap', '-5');
+await s.page.click('#bnf-paper-card >> text=Save');
+text = await s.page.innerText('#bnf-paper-card');
+check('invalid field is rejected with a field-level message and nothing is saved', /Max capital per trade: enter a number/.test(text) && JSON.parse(p1.settings()).budgets === undefined, text.slice(0, 300));
+// 2) partial save: rate (with source) and one limit; the card says exactly what is still missing
+await s.page.fill('#bnfp-rate', '0'); await s.page.fill('#bnfp-rate-prov', 'SYNTHETIC_ZERO_RATE_TEST'); await s.page.fill('#bnfp-cap', '500000');
+await s.page.click('#bnf-paper-card >> text=Save');
+text = await s.page.innerText('#bnf-paper-card');
+check('partial save keeps what was entered and names what is still missing', /Saved\./.test(text) && /Still missing: .*Max planned loss.*Portfolio max loss.*Paper account balance/.test(text), text.slice(0, 500));
+check('rate provenance is retained', JSON.parse(p1.settings()).rate_provenance === 'SYNTHETIC_ZERO_RATE_TEST', p1.settings());
+// 3) the rest (the rate field is left blank: its stored value and provenance are retained)
+await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s.page.fill('#bnfp-rate', ''); await s.page.fill('#bnfp-rate-prov', '');
+await s.page.fill('#bnfp-loss', '20000'); await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
+await s.page.fill('#bnfp-bal', '2000000');
 await s.page.click('#bnf-paper-card >> text=Save');
 const saved = JSON.parse(p1.settings());
-check('owner form saved rate, provenance and the four limits through the bridge', saved.rate === 0 && saved.budgets && saved.budgets.max_loss_budget_rupees === 20000, saved);
+check('owner form saved rate, provenance, the four limits and the Paper balance through the bridge',
+  saved.rate === 0 && saved.rate_provenance === 'SYNTHETIC_ZERO_RATE_TEST' && saved.budgets.max_loss_budget_rupees === 20000 &&
+  saved.budgets.max_per_trade_capital_rupees === 500000 && saved.paper_account.balance_rupees === 2000000, saved);
 // the app's other inputs (exposure, funds) arrive from their own sources, not this form: labelled here
 fs.writeFileSync(p1.settingsPath, JSON.stringify({ ...saved, external_open_risk_rupees: 0, external_open_risk_source: 'LABELLED_TEST_NO_OPEN_MANUAL_PAPER',
   strikes_each_side: 4, auto_admit_paper_entries: false }));
@@ -148,11 +187,16 @@ check('ENTER card on the ordinary Trade screen shows entry price, exit range, ne
   /Enter LONG CE/.test(text) && /Executable entry/.test(text) && /Expected after costs/.test(text) && /Stop/.test(text) && /Target/.test(text) && /64300/.test(text), text.slice(0, 600));
 step('S2_enter', { now: ist(T0 + 5000), decision_id: D, legs_signature: sig, legs: p1.card().legs });
 
-p1.now = T0 + 6000;
+p1.now = T0 + 120000;                                      // a tap 120 s after the poll: the poll's quotes are stale
 p1.sinkMode = 'DOWN';                                      // the network drops exactly when the tap uploads
 await s.page.evaluate(ms => { window.__nowMs = ms; }, p1.now);
 await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
 text = await s.page.innerText('#bnf-paper-card');
+check('the bridge returned at once: durable PENDING, nothing admitted yet, no worker work done', p1.overview().length === 0 && p1.refreshes === 0 &&
+  /PENDING/.test(text) && p1.deferred.length === 1, { text: text.slice(0, 200), deferred: p1.deferred.length });
+p1.drain();                                                // the background worker: fresh quotes, funds, risk, margin, admission
+check('the worker fetched FRESH quotes at tap time (>90 s after the poll)', p1.refreshes === 1, p1.refreshes);
+text = await show(s, p1);
 let ov = p1.overview();
 check('tap admitted exactly the shown decision: position id == decision id', ov.length === 1 && ov[0].plan_id === D, ov);
 check('screen now shows HOLD', /HOLD/.test(text), text.slice(0, 300));
@@ -213,6 +257,7 @@ check('hedged ENTER card lists BOTH legs', p2.card().legs.length === 2 && /Enter
 p2.now = T0 + 1000;
 await s.page.evaluate(ms => { window.__nowMs = ms; }, p2.now);
 await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
+p2.drain();
 ov = p2.overview();
 check('hedged tap admitted both legs under the shown decision id', ov.length === 1 && ov[0].plan_id === D2 && ov[0].instrument_keys.length === 2, ov);
 step('S8_hedged_admitted', { decision_id: D2, plan_id: ov[0].plan_id, legs: ov[0].instrument_keys });
@@ -252,7 +297,9 @@ await show(s, p3);
 fs.rmSync(path.join(p3.dir, 'bnf_raw_capture_v1'), { recursive: true, force: true });        // quotes unavailable at the tap
 p3.now = T0 + 30000;
 await s.page.evaluate(ms => { window.__nowMs = ms; }, p3.now);
+p3.refreshFails = true;                                                                     // the broker quote fetch fails at the tap
 await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade');
+p3.drain(); p3.refreshFails = false;
 let led = JSON.parse(py(`import bnf_admit_request_v1 as r\nprint(json.dumps(r.get(a[0], a[1])))`, [p3.dir, D3]));
 check('tap with no executable quotes stays PENDING (nothing opened)', led.status === 'PENDING' && p3.overview().length === 0, led);
 p3.setup(`import bnf_scenario_engine_v1 as se\nfrom bnf_cp2_testlib import synthetic_artifact\nBEAR=[(-0.010,0.004)]*52+[(0.002,-0.002)]*12\n` +
@@ -292,6 +339,74 @@ check('official value booked on the next poll, once, same position identity', sx
 p4.flush(); p4.cycle(LATE + 2000); p4.flush();
 check('exactly one settlement close row uploaded across polls and flushes', p4.sent.filter(k => k === 'close__' + D4).length === 1, p4.sent);
 step('S12_expiry_settlement', { plan_id: D4, costs_basis: sx.actions[0].close.costs_basis, net_rupees: sx.actions[0].close.net_rupees, sent: p4.sent });
+await s.ctx.close();
+
+// ================================ scenario 5: manual close -- from the screen, async, durable, one close =======================
+let p5 = new Phone('manual'); p5.setup();
+s = await openScreen(p5);
+s.page.on('dialog', d => d.accept());
+fs.writeFileSync(p5.settingsPath, JSON.stringify(JSON.parse(py(`import test_bnf_paper_cycle_v1 as t\nprint(json.dumps(t.settings(auto_admit_paper_entries=False)))`, [p5.dir]))));
+p5.cycle(T0);
+const D5 = p5.card().decision_id;
+await show(s, p5);
+p5.now = T0 + 20000;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p5.now);
+await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade'); p5.drain();
+p5.cycle(T0 + STEP);                                                                          // a HOLD poll
+text = await show(s, p5);
+const capBefore = p5.card().capital;
+check('HOLD with capital reserved (free = available - reserved)', /HOLD/.test(text) && capBefore.reserved_rupees > 0 &&
+  Math.abs(capBefore.free_rupees - (capBefore.available_rupees - capBefore.reserved_rupees)) < 1e-6, capBefore);
+p5.now = T0 + STEP + 30000;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p5.now);
+await s.page.click('#bnf-paper-card >> text=Close now');
+check('Close now returned at once (durable request, worker pending), nothing closed yet', p5.overview()[0].status === 'OPEN' && p5.deferred.length === 1, p5.overview());
+p5.bridge('requestBnfPaperClose', [D5]);                                                      // a duplicate callback
+p5.drain();
+check('the manual close happened ONCE, EXIT_MANUAL, same position identity', p5.overview()[0].status === 'CLOSED' && p5.overview()[0].plan_id === D5 &&
+  JSON.parse(py(`import bnf_paper_entry_v1 as e, bnf_decision_plan_v1 as p\nprint(json.dumps(p.get_plan(e.store_dir(a[0]), a[1])['close']))`, [p5.dir, D5])).trigger === 'EXIT_MANUAL', p5.overview());
+p5.cycle(T0 + 2 * STEP); p5.flush();
+check('exactly one close row uploaded; reserved capital released once', p5.sent.filter(k => k === 'close__' + D5).length === 1 && p5.card().capital.reserved_rupees === 0, { sent: p5.sent, cap: p5.card().capital });
+step('S13_manual_close', { plan_id: D5, sent: p5.sent, capital_after: p5.card().capital });
+await s.ctx.close();
+
+// hedged manual close: one leg has no executable quote -> pending, retried; then ONE paired close
+let p6 = new Phone('manualspread'); p6.setup();
+s = await openScreen(p6);
+s.page.on('dialog', d => d.accept());
+const vert6 = JSON.parse(py(`import bnf_paper_entry_v1 as e, test_bnf_paper_cycle_v1 as t\nfrom bnf_cp2_testlib import T0, SYNTHETIC_BUDGETS\n` +
+  `cands = e.poll(a[0], t.settings(), T0)['candidates']\n` +
+  `margin = {c['candidate_id']: {'required_margin_rupees': 40000.0, 'as_of_ms': T0, 'includes_debit': False} for c in cands if c['kind'] in ('BULL_CALL','BEAR_PUT','BULL_PUT','BEAR_CALL')}\n` +
+  `b = dict(SYNTHETIC_BUDGETS, max_worst_case_loss_rupees=12000.0, settings_source='SYNTHETIC_TEST_SETTINGS')\n` +
+  `print(json.dumps(dict(t.settings(auto_admit_paper_entries=False), margin_evidence=margin, budgets=b)))`, [p6.dir]));
+fs.writeFileSync(p6.settingsPath, JSON.stringify(vert6));
+p6.cycle(T0);
+const D6 = p6.card().decision_id;
+await show(s, p6);
+p6.now = T0 + 20000;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p6.now);
+await s.page.click('#bnf-paper-card >> text=Paper admit exactly this trade'); p6.drain();
+check('hedged position admitted (two legs) and its capital reserved', p6.overview()[0].instrument_keys.length === 2 && p6.card().capital.reserved_rupees > 0, p6.card().capital);
+const legs6 = p6.overview()[0].instrument_keys;
+const reserved6 = p6.card().capital.reserved_rupees;
+p6.now = T0 + STEP;
+await s.page.evaluate(ms => { window.__nowMs = ms; }, p6.now);
+await show(s, p6);
+p6.quoteOpts = { drop_keys: [legs6[1]] };                                                    // one leg has no executable quote
+await s.page.click('#bnf-paper-card >> text=Close now'); p6.drain();
+ov = p6.overview();
+text = await show(s, p6);
+check('hedged manual close stays PENDING (EXIT_MANUAL intent durable); nothing closed one leg at a time',
+  ov[0].status === 'EXIT_PENDING' && ov[0].exit_intent.trigger === 'EXIT_MANUAL' && ov[0].close === null && /EXIT/.test(text), { ov, text: text.slice(0, 250) });
+p6.quoteOpts = {};                                                                           // quotes recover; the next poll retries
+p6.now = T0 + 2 * STEP; p6.refreshQuotes();                                                  // (the poll's own capture of both legs)
+const e6 = p6.cycle(T0 + 2 * STEP);
+check('closes ONCE with both legs, same position identity; reservation released', p6.overview()[0].status === 'CLOSED' &&
+  Object.keys(p6.overview()[0].close.exit_prices).length === 2 && p6.overview()[0].plan_id === D6 && p6.card().capital.reserved_rupees === 0, { ov: p6.overview(), cap: p6.card().capital });
+p6.flush(); p6.now = T0 + 3 * STEP; p6.refreshQuotes(); p6.cycle(T0 + 3 * STEP); p6.flush();
+check('one admission and one close uploaded; unsent rows were visible while the network was down',
+  p6.sent.filter(k => k === 'admission__' + D6).length === 1 && p6.sent.filter(k => k === 'close__' + D6).length === 1, p6.sent);
+step('S14_hedged_manual_close', { plan_id: D6, reserved_before: reserved6, sent: p6.sent });
 await s.ctx.close();
 
 await browser.close(); server.close();

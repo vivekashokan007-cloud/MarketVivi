@@ -5636,14 +5636,41 @@ function bnfPaperAdmitTap(decisionId, legsSignature) {
     let res = null;
     try { res = safeParseNB(bridge.requestBnfPaperAdmission(String(decisionId), String(legsSignature)), null); } catch (e) { res = null; }
     const r = res && res.request ? res.request : { status: 'ERROR', reason: 'NO_RESPONSE' };
-    STATE.bnfPaperLastTap = { decision_id: String(decisionId), status: r.status, reason: r.reason || null };
+    // The bridge returns at once with a durable PENDING request; fresh quotes, funds, risk and margin are checked on a
+    // background worker. Follow the persisted state on the card instead of waiting here.
+    STATE.bnfPaperLastTap = { decision_id: String(decisionId), status: r.status, reason: r.reason || null, since: Date.now() };
     renderBnfPaperCard();
+    bnfPaperFollowRequest(String(decisionId));
+}
+
+const BNF_PAPER_TERMINAL = /^(ADMITTED|REFUSED|EXPIRED|REJECTED|ERROR)/;
+function bnfPaperFollowRequest(decisionId, tries = 0) {
+    const c = bnfPaperCardView();
+    const lr = c && c.last_request && c.last_request.decision_id === decisionId ? c.last_request : null;
+    if (lr) STATE.bnfPaperLastTap = Object.assign({}, STATE.bnfPaperLastTap, { status: lr.status, reason: lr.reason || null });
+    renderBnfPaperCard();
+    const done = lr && BNF_PAPER_TERMINAL.test(String(lr.status));
+    // PENDING can persist (e.g. waiting for funds); stop following after ~90 s, the card still shows the state on every poll.
+    if (!done && tries < 60) setTimeout(() => bnfPaperFollowRequest(decisionId, tries + 1), 1500);
 }
 
 function bnfPaperConfirmClose(planId) {
-    if (!planId || !confirm('Close this Paper position now? Both legs close together on fresh quotes.')) return;
-    bnfPaperSetSetting({ confirm_close_plan_id: planId });
+    if (!planId || !confirm('Close this Paper position now? Both legs close together on fresh quotes; if one leg cannot fill yet it stays pending and retries.')) return;
+    const bridge = nativeBridge();
+    if (!bridge || typeof bridge.requestBnfPaperClose !== 'function') { alert('Close is not available in this build.'); return; }
+    let res = null;
+    try { res = safeParseNB(bridge.requestBnfPaperClose(String(planId)), null); } catch (e) { res = null; }
+    const r = res && res.request ? res.request : { status: 'ERROR' };
+    STATE.bnfPaperLastTap = { decision_id: '', status: 'CLOSE_' + r.status, reason: r.reason || null, since: Date.now() };
     renderBnfPaperCard();
+    bnfPaperFollowClose(String(planId));
+}
+
+function bnfPaperFollowClose(planId, tries = 0) {
+    const c = bnfPaperCardView();
+    const pos = c && (c.positions || []).find(p => p.plan_id === planId);
+    renderBnfPaperCard();
+    if ((!pos || /^(OPEN|EXIT_PENDING)$/.test(String(pos.status))) && tries < 40) setTimeout(() => bnfPaperFollowClose(planId, tries + 1), 1500);
 }
 
 function bnfPaperSubmitSettlement(expiry) {
@@ -5653,23 +5680,49 @@ function bnfPaperSubmitSettlement(expiry) {
     if (!Number.isFinite(v) || v <= 0 || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value.'); return; }
     if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '? It will be booked once.')) return;
     const res = safeParseNB(bridge.setBnfPaperSettlementValue(String(expiry), v, ref), null) || {};
-    STATE.bnfPaperLastTap = { decision_id: '', status: res.stored ? 'SETTLEMENT_VALUE_RECORDED' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
+    STATE.bnfPaperLastTap = { decision_id: '', status: (res.queued || res.stored) ? 'SETTLEMENT_VALUE_QUEUED_BOOKED_BY_NEXT_POLL' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
     renderBnfPaperCard();
 }
 
+function bnfPaperParseField(id, label, errors, { allowZero = true } = {}) {
+    const raw = (document.getElementById(id)?.value ?? '').trim();
+    if (raw === '') return undefined;                           // untouched/blank: keep what is stored, say it is still missing
+    const v = Number(raw);
+    if (!Number.isFinite(v) || v < 0 || (!allowZero && v === 0)) { errors.push(label + ': enter a number' + (allowZero ? ' ≥ 0' : ' > 0')); return null; }
+    return v;
+}
+
 function bnfPaperSaveSettings() {
-    const num = id => { const v = parseFloat(document.getElementById(id)?.value); return Number.isFinite(v) && v >= 0 ? v : null; };
-    const rate = num('bnfp-rate');
-    const prov = (document.getElementById('bnfp-rate-prov')?.value || '').trim();
-    const budgets = {
-        max_per_trade_capital_rupees: num('bnfp-cap'), max_loss_budget_rupees: num('bnfp-loss'),
-        max_worst_case_loss_rupees: num('bnfp-worst'), portfolio_max_loss_rupees: num('bnfp-port'),
-        settings_source: 'OWNER_ENTERED_' + new Date().toISOString().slice(0, 10)
-    };
-    const patch = { auto_admit_paper_entries: !!document.getElementById('bnfp-auto')?.checked };
-    if (rate !== null && prov) { patch.rate = rate / 100; patch.rate_provenance = prov; }
-    if (Object.values(budgets).slice(0, 4).every(v => v !== null)) patch.budgets = budgets;
-    bnfPaperSetSetting(patch);
+    const cur = readNativeJson('getBnfPaperSettings', {}) || {};
+    const errors = [], patch = { auto_admit_paper_entries: !!document.getElementById('bnfp-auto')?.checked };
+    // rate: a new rate needs a provenance; an existing provenance is RETAINED when only the rate changes
+    const rate = bnfPaperParseField('bnfp-rate', 'Discount rate %', errors);
+    const prov = (document.getElementById('bnfp-rate-prov')?.value || '').trim() || cur.rate_provenance || '';
+    if (rate !== undefined && rate !== null) {
+        if (!prov) errors.push('Rate source/date: required with a rate');
+        else { patch.rate = rate / 100; patch.rate_provenance = prov; }
+    } else if (rate === undefined && (document.getElementById('bnfp-rate-prov')?.value || '').trim() && cur.rate != null) {
+        patch.rate_provenance = prov;
+    }
+    // budgets: each field saved on its own; blanks keep the stored value; the card says which are still missing
+    const budgets = Object.assign({}, cur.budgets || {});
+    const fields = [['bnfp-cap', 'Max capital per trade', 'max_per_trade_capital_rupees'], ['bnfp-loss', 'Max planned loss', 'max_loss_budget_rupees'],
+                    ['bnfp-worst', 'Max worst-case loss', 'max_worst_case_loss_rupees'], ['bnfp-port', 'Portfolio max loss', 'portfolio_max_loss_rupees']];
+    for (const [id, label, key] of fields) {
+        const v = bnfPaperParseField(id, label, errors);
+        if (v !== undefined && v !== null) budgets[key] = v;
+    }
+    budgets.settings_source = 'OWNER_ENTERED_' + new Date().toISOString().slice(0, 10);
+    patch.budgets = budgets;
+    const bal = bnfPaperParseField('bnfp-bal', 'Paper account balance', errors);
+    if (bal !== undefined && bal !== null) patch.paper_account = { balance_rupees: bal, source: 'OWNER_CONFIGURED_PAPER_ACCOUNT', as_of_ms: Date.now() };
+    if (errors.length) { STATE.bnfPaperSettingsMsg = { ok: false, lines: errors }; renderBnfPaperCard(); return; }
+    const saved = bnfPaperSetSetting(patch);
+    const missing = [];
+    if (patch.rate == null && cur.rate == null) missing.push('discount rate');
+    for (const [, label, key] of fields) if (budgets[key] == null) missing.push(label);
+    if (!(patch.paper_account || cur.paper_account)) missing.push('Paper account balance (or broker funds)');
+    STATE.bnfPaperSettingsMsg = { ok: !!saved, lines: [saved ? 'Saved.' : 'Could not save.'].concat(missing.length ? ['Still missing: ' + missing.join(', ')] : []) };
     renderBnfPaperCard();
 }
 
@@ -5678,7 +5731,9 @@ function bnfPaperSettingsForm() {
     const b = cur.budgets || {};
     const f = (id, label, v) => `<label style="font-size:11px;display:block;margin-top:4px">${label}
         <input id="${id}" type="number" min="0" step="any" value="${v == null ? '' : escapeHtml(String(v))}" style="width:130px;margin-left:6px"></label>`;
-    return `<details style="margin-top:8px"><summary style="font-size:12px;cursor:pointer">Paper limits and inputs (owner settings)</summary>
+    const m = STATE.bnfPaperSettingsMsg;
+    const msg = m ? `<div style="font-size:11px;margin-top:4px;color:${m.ok ? '#16a34a' : '#dc2626'}">${m.lines.map(escapeHtml).join('<br>')}</div>` : '';
+    return `<details ${m ? 'open' : ''} style="margin-top:8px"><summary style="font-size:12px;cursor:pointer">Paper limits and inputs (owner settings)</summary>
         ${f('bnfp-rate', 'Discount rate % p.a.', cur.rate == null ? '' : cur.rate * 100)}
         <label style="font-size:11px;display:block;margin-top:4px">Rate source/date
             <input id="bnfp-rate-prov" type="text" value="${escapeHtml(String(cur.rate_provenance || ''))}" placeholder="e.g. RBI 91d T-bill 2026-12-05" style="width:200px;margin-left:6px"></label>
@@ -5686,9 +5741,11 @@ function bnfPaperSettingsForm() {
         ${f('bnfp-loss', 'Max planned loss ₹', b.max_loss_budget_rupees)}
         ${f('bnfp-worst', 'Max worst-case loss ₹', b.max_worst_case_loss_rupees)}
         ${f('bnfp-port', 'Portfolio max loss ₹', b.portfolio_max_loss_rupees)}
+        ${f('bnfp-bal', 'Paper account balance ₹ (used when broker funds are not read)', cur.paper_account ? cur.paper_account.balance_rupees : '')}
         <label style="font-size:11px;display:block;margin-top:6px"><input id="bnfp-auto" type="checkbox" ${cur.auto_admit_paper_entries ? 'checked' : ''}> Auto-admit recommendations (Paper only)</label>
         <button onclick="bnfPaperSaveSettings()" style="margin-top:6px;padding:4px 12px;font-size:12px;border:1px solid var(--border);background:transparent;border-radius:6px">Save</button>
-        <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Nothing is assumed: a blank limit keeps the card on WAIT and says which one.</div></details>`;
+        ${msg}
+        <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Each field saves on its own. Nothing is assumed: a blank limit keeps the card on WAIT and the card names which one.</div></details>`;
 }
 
 const BNF_INPUT_LABELS = {
@@ -5696,6 +5753,20 @@ const BNF_INPUT_LABELS = {
     loss_limits: 'Loss limits', available_funds: 'Available funds', existing_paper_exposure: 'Existing Paper exposure',
     hedged_margin: 'Hedged margin quote'
 };
+
+function bnfPaperCapitalSync(c) {
+    const e = escapeHtml, k = c.capital, sy = c.sync;
+    let out = '';
+    if (k) {
+        out += k.status === 'OK'
+            ? `<div style="font-size:11px;margin-top:6px">Paper capital (${e(k.basis || '')}): available ${bnfPaperRupees(k.available_rupees)} · reserved ${bnfPaperRupees(k.reserved_rupees)} · <b>free ${bnfPaperRupees(k.free_rupees)}</b></div>`
+            : `<div style="font-size:11px;margin-top:6px;color:#f59e0b">Paper capital: ${e(k.status)} — admission is refused until a Paper account balance is entered or fresh broker funds are read.</div>`;
+    }
+    if (sy && sy.pending > 0) {
+        out += `<div style="font-size:11px;margin-top:4px;color:#f59e0b">Not yet synced: ${e(String(sy.pending))} row(s)${sy.oldest_age_s != null ? ' · oldest ' + e(String(sy.oldest_age_s)) + 's' : ''}${sy.last_error ? ' · ' + e(String(sy.last_error)) : ''} (kept on this phone; retried automatically)</div>`;
+    }
+    return out;
+}
 
 function bnfPaperInputsTable(inputs) {
     if (!inputs) return '';
@@ -5771,7 +5842,7 @@ function renderBnfPaperCard() {
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${lr}${positions}${actions}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${lr}${positions}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
