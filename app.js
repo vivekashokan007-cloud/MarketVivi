@@ -5843,7 +5843,8 @@ function renderBnfPaperCard() {
     const e = escapeHtml;
     const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
     const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
-    const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}
+    const disclosures = (c.disclosures || []).map(d => `<div style="font-size:11px;margin-top:4px;color:#b45309">${e(d.text)}</div>`).join('');
+    const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}${p.state_note ? `<div style="font-size:11px;color:#b45309">${e(p.state_note)}</div>` : ''}
         ${/^(OPEN|EXIT_PENDING)$/.test(String(p.status)) ?
             `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
     const actions = (c.position_actions || []).map(a => {
@@ -5874,7 +5875,7 @@ function renderBnfPaperCard() {
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${body}${lr}${positions}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${lr}${positions}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {

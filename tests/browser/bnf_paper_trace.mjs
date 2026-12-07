@@ -58,6 +58,8 @@ class Phone {
       if (this.sink.has(k) && this.sink.get(k) !== body) throw new Error('sink: immutable payload violated ' + k);
       this.sink.set(k, body); this.sent.push(row.key);
       py(`import bnf_sync_outbox_v1 as o\nprint(o.ack_json(a[0], a[1]))`, [this.dir, row.key]); sent++;
+      // Mirrors the coordinator: the server stored THIS close, so it stops being provisional (capital released, outcome realized)
+      if (row.kind === 'close') py(`import bnf_paper_entry_v1 as e\nprint(e.record_close_confirmation_json(a[0], a[1], 'CONFIRMED', 'SERVER_STORED', a[2]))`, [this.dir, row.decision_id, this.now]);
     }
     return { sent, failed, remaining: this.pending().length };
   }
@@ -425,6 +427,8 @@ check('hedged manual close stays PENDING (EXIT_MANUAL intent durable); nothing c
 p6.quoteOpts = {};                                                                           // quotes recover; the next poll retries
 p6.now = T0 + 2 * STEP; p6.refreshQuotes();                                                  // (the poll's own capture of both legs)
 const e6 = p6.cycle(T0 + 2 * STEP);
+p6.flush();                                                                                  // the server confirms the close in the same tick (online)
+p6.cycle(T0 + 2 * STEP + 1000);                                                              // the next poll refreshes the card with the confirmed (released) capital
 check('closes ONCE with both legs, same position identity; reservation released', p6.overview()[0].status === 'CLOSED' &&
   Object.keys(p6.overview()[0].close.exit_prices).length === 2 && p6.overview()[0].plan_id === D6 && p6.card().capital.reserved_rupees === 0, { ov: p6.overview(), cap: p6.card().capital });
 p6.flush(); p6.now = T0 + 3 * STEP; p6.refreshQuotes(); p6.cycle(T0 + 3 * STEP); p6.flush();
