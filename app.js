@@ -5706,7 +5706,8 @@ function bnfPaperSaveSettings() {
     }
     // budgets: each field saved on its own; blanks keep the stored value; the card says which are still missing
     const budgets = Object.assign({}, cur.budgets || {});
-    const fields = [['bnfp-cap', 'Max capital per trade', 'max_per_trade_capital_rupees'], ['bnfp-loss', 'Max planned loss', 'max_loss_budget_rupees'],
+    // The per-trade capital cap was REMOVED by the owner (2026-12-07): the only per-trade limit is available capital, derived natively.
+    const fields = [['bnfp-loss', 'Max planned loss', 'max_loss_budget_rupees'],
                     ['bnfp-worst', 'Max worst-case loss', 'max_worst_case_loss_rupees'], ['bnfp-port', 'Portfolio max loss', 'portfolio_max_loss_rupees']];
     for (const [id, label, key] of fields) {
         const v = bnfPaperParseField(id, label, errors);
@@ -5752,7 +5753,6 @@ function bnfPaperSettingsForm() {
         ${f('bnfp-rate', 'Discount rate % p.a.', cur.rate == null ? '' : cur.rate * 100)}
         <label style="font-size:11px;display:block;margin-top:4px">Rate source/date
             <input id="bnfp-rate-prov" type="text" value="${escapeHtml(String(cur.rate_provenance || ''))}" placeholder="e.g. RBI 91d T-bill 2026-12-05" style="width:200px;margin-left:6px"></label>
-        ${f('bnfp-cap', 'Max capital per trade ₹', b.max_per_trade_capital_rupees)}
         ${f('bnfp-loss', 'Max planned loss ₹', b.max_loss_budget_rupees)}
         ${f('bnfp-worst', 'Max worst-case loss ₹', b.max_worst_case_loss_rupees)}
         ${f('bnfp-port', 'Portfolio max loss ₹', b.portfolio_max_loss_rupees)}

@@ -39,7 +39,7 @@ class Phone {
   settings() { try { return fs.readFileSync(this.settingsPath, 'utf8'); } catch { return '{}'; } }
   setup(extraPy = '') {
     py(`from bnf_device_fixture import write_device_files\nimport bnf_paper_entry_v1 as e, test_bnf_paper_cycle_v1 as t\nroot = a[0]\nwrite_device_files(root)\n` +
-       `e.write_artifacts(root, t.SESSION, t.artifacts(), provenance='SYNTHETIC_TEST_ARTIFACTS')\n${extraPy}\nprint('ok')`, [this.dir]);
+       `e.write_artifacts(root, t.SESSION, t.artifacts(), provenance='SYNTHETIC_TEST_ARTIFACTS')\nimport bnf_paper_restore_v1 as _r\n_r.apply_rows(root, [], 1)   # this phone has completed its owner-scoped readback (the restore gate has its own tests)\n${extraPy}\nprint('ok')`, [this.dir]);
   }
   synth(base, newMs, extra = {}) {
     py(`from bnf_device_fixture import fixture_records, shifted_quote_records, write_device_files\nwrite_device_files(a[0], shifted_quote_records(fixture_records(), a[1], a[2], **a[3]))\nprint('ok')`,
@@ -167,25 +167,26 @@ step('S1_wait', { now: ist(T0), card_state: p1.card().state, binding: p1.card().
 // owner enters limits through the screen's own form
 await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
 // 1) a partial / invalid save is explicit: field-level error, nothing half-saved, and a list of what is still missing
-await s.page.fill('#bnfp-cap', '-5');
+await s.page.fill('#bnfp-loss', '-5');
 await s.page.click('#bnf-paper-card >> text=Save');
 text = await s.page.innerText('#bnf-paper-card');
-check('invalid field is rejected with a field-level message and nothing is saved', /Max capital per trade: enter a number/.test(text) && JSON.parse(p1.settings()).budgets === undefined, text.slice(0, 300));
+check('invalid field is rejected with a field-level message and nothing is saved', /Max planned loss: enter a number/.test(text) && JSON.parse(p1.settings()).budgets === undefined, text.slice(0, 300));
 // 2) partial save: rate (with source) and one limit; the card says exactly what is still missing
-await s.page.fill('#bnfp-rate', '0'); await s.page.fill('#bnfp-rate-prov', 'SYNTHETIC_ZERO_RATE_TEST'); await s.page.fill('#bnfp-cap', '500000');
+await s.page.fill('#bnfp-rate', '0'); await s.page.fill('#bnfp-rate-prov', 'SYNTHETIC_ZERO_RATE_TEST'); await s.page.fill('#bnfp-loss', '20000');
 await s.page.click('#bnf-paper-card >> text=Save');
 text = await s.page.innerText('#bnf-paper-card');
-check('partial save keeps what was entered and names what is still missing', /Saved\./.test(text) && /Still missing: .*Max planned loss.*Portfolio max loss.*Paper account balance/.test(text), text.slice(0, 500));
+check('partial save keeps what was entered and names what is still missing', /Saved\./.test(text) && /Still missing: .*Max worst-case loss.*Portfolio max loss.*Paper account balance/.test(text), text.slice(0, 500));
 check('rate provenance is retained', JSON.parse(p1.settings()).rate_provenance === 'SYNTHETIC_ZERO_RATE_TEST', p1.settings());
 // 3) the rest (the rate field is left blank: its stored value and provenance are retained)
 await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
 await s.page.fill('#bnfp-rate', ''); await s.page.fill('#bnfp-rate-prov', '');
-await s.page.fill('#bnfp-loss', '20000'); await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
+await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
 await s.page.click('#bnf-paper-card >> text=Save');
 let saved = JSON.parse(p1.settings());
-check('owner form saved rate, provenance and the four limits; an ordinary save did NOT create a Paper account',
+const document_has_no_cap = (await s.page.locator('#bnfp-cap').count()) === 0;
+check('owner form saved rate, provenance and the three risk limits (no per-trade cap exists any more); an ordinary save did NOT create a Paper account',
   saved.rate === 0 && saved.rate_provenance === 'SYNTHETIC_ZERO_RATE_TEST' && saved.budgets.max_loss_budget_rupees === 20000 &&
-  saved.budgets.max_per_trade_capital_rupees === 500000 && saved.paper_account === undefined, saved);
+  saved.budgets.max_per_trade_capital_rupees === undefined && document_has_no_cap && saved.paper_account === undefined, saved);
 // the account is stated through its own explicit control (native clock stamps as_of)
 p1.now = T0 + 1000;
 await s.page.fill('#bnfp-reset-bal', '2000000');
