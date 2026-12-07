@@ -7164,6 +7164,11 @@ function indexAuthorityEntryAuthorization(candidate, bi) {
     if (act.value !== 'CANDIDATES') return { allowed: false, reason: `${ix} action ${act.value}: ${(act.reasons || []).join(', ') || dec.reason_codes?.join(', ') || ''}` };
     if (!(act.candidate_ids || []).includes(candidate?.id)) return { allowed: false, reason: `Candidate is not one of ${ix}'s policy candidates` };
     if (candidate?.entryEligible !== true) return { allowed: false, reason: 'Execution/risk checks not met' };
+    if (bi?.decision_authority?.entry_recommendation_admission_notification_management === 'bnf_paper_entry_v1') {
+        // The brain's managed selection is recorded evidence only. New Bank Nifty entries are recommended and admitted by the BNF card;
+        // an explicit manual Paper choice (PENDING_STRUCTURE_CHOICE path) is separate and unaffected.
+        return { allowed: false, reason: 'BNF_AUTHORITY_OWNS_ENTRY: use the BNF recommendation above, or choose a structure explicitly for manual Paper' };
+    }
     const managed = bi?.managed_policy?.[ix];
     if (!managed?.selected || managed.selected.candidate_id !== candidate?.id) {
         return { allowed: false, reason: `Managed entry not admitted: ${managed?.reason || 'unknown'}` };
