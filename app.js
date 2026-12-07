@@ -7449,6 +7449,11 @@ function setSingleLegCapitalPrompt() {
 }
 function renderSingleLegCard(bi) {
     resumeSingleLegPending();
+    if (!!(bi && bi.decision_authority && bi.decision_authority.entry_recommendation_admission_notification_management === 'bnf_paper_entry_v1')) {
+        // One authority: Bank Nifty entries are recommended, admitted and announced by the BNF card at the top of this tab. Existing
+        // single-leg positions are still listed and managed below (renderSingleLegTradeStatus); only NEW entry is closed here.
+        return '<div class="brain-detail sl-row" data-index="BNF">Bank Nifty single-leg Paper entry is handled by the BNF recommendation above; no separate proposal or admission is offered here.</div>';
+    }
     const on = singleLegEnabled();
     const plans = bi?.single_leg_by_index || {};
     const sel = getIndexSelector();
@@ -9242,8 +9247,9 @@ function slTraceObserveTrade(origin) {
 }
 
 function renderAuthorityWatchlist(bi) {
+    const authorityBanner = !!(bi && bi.decision_authority && bi.decision_authority.entry_recommendation_admission_notification_management === 'bnf_paper_entry_v1') ? '<div class="brain-detail" style="font-size:11px;margin-bottom:6px">Evidence only — the index-direction output below is not a recommendation. The recommendation is the BNF card above. Manual Paper entry stays available.</div>' : '';
     const shown = ['BNF'];
-    return `<div class="section-note">Per-index policy alternatives · choose explicitly for Paper</div>` + shown.map(ix => {
+    return authorityBanner + `<div class="section-note">Per-index policy alternatives · choose explicitly for Paper</div>` + shown.map(ix => {
         const d = bi.by_index?.[ix] || {};
         const cs = bi.candidates_by_index?.[ix] || [];
         return `<section class="ia-index-section" data-index="${iaEsc(ix)}"><h3>${iaEsc(ix)} · ${iaEsc(d.direction?.value || 'UNAVAILABLE')}</h3>
