@@ -5781,24 +5781,33 @@ function bnfPaperInputsTable(inputs) {
         <table style="font-size:11px;margin-top:4px">${rows}</table></details>`;
 }
 
+function bnfPaperCloseLabel(x) {
+    return x && x.text ? escapeHtml(x.text) : '—';
+}
+
 function bnfPaperEnterBody(c) {
     const e = escapeHtml;
     const p = c.projection || {};
-    const n = p.net_rupees_after_costs || {};
+    const m = p.managed_policy || {};
+    const h = p.held_to_horizon || {};
+    const mg = c.margin || {};
     const legs = (c.legs_detail || []).map(l => `<tr>
         <td>${e(l.side)} ${e(String(l.strike))} ${e(l.option_type)}</td>
         <td>${bnfPaperPx(l.executable_entry_px)} <span style="color:var(--text-muted)">(${e(l.entry_basis)})</span></td>
-        <td>${bnfPaperPx(l.exit_p10_px)} – ${bnfPaperPx(l.exit_p90_px)} <span style="color:var(--text-muted)">med ${bnfPaperPx(l.exit_p50_px)}</span></td></tr>`).join('');
+        <td>${bnfPaperPx(l.exit_p10_px)} – ${bnfPaperPx(l.exit_p90_px)} <span style="color:var(--text-muted)">med ${bnfPaperPx(l.exit_p50_px)} · ${l.exit_action === 'BUY_BACK' ? 'buy back' : 'sell to close'} · if held to horizon</span></td></tr>`).join('');
     const adm = c.admission || {};
     const expired = Number.isFinite(c.admit_valid_until_ms) && Date.now() > c.admit_valid_until_ms;
     const canTap = adm.status === 'NOT_REQUESTED' && c.state === 'ENTER' && !expired;
     const lr = STATE.bnfPaperLastTap && STATE.bnfPaperLastTap.decision_id === c.decision_id ? STATE.bnfPaperLastTap : null;
     const tapMsg = lr ? `<div style="font-size:12px;margin-top:4px;color:#0ea5e9">Your request: ${e(lr.status)}${lr.reason ? ' · ' + e(lr.reason) : ''}</div>` : '';
     return `<div style="margin-top:4px;font-weight:600">Enter ${e(String(c.structure || '').replace('_', ' '))} · exp ${e(String(c.exit_by_ist || '').slice(0, 10))} · ${e(String(c.units || ''))} units</div>
-        <table style="font-size:12px;margin-top:4px;border-collapse:collapse"><tr style="color:var(--text-muted)"><td>Leg</td><td>Executable entry</td><td>Forecast exit premium (p10–p90)</td></tr>${legs}</table>
+        <div style="font-size:12px;margin-top:4px">${e(c.thesis_text || '')}</div>
+        <table style="font-size:12px;margin-top:4px;border-collapse:collapse"><tr style="color:var(--text-muted)"><td>Leg</td><td>Executable entry</td><td>Forecast premium if HELD to the horizon (p10–p90)</td></tr>${legs}</table>
         <div style="font-size:12px;margin-top:4px">Supported until ${e(p.supported_until_ist || '')} (${e(p.horizon || '')}; reassessed, not a forced exit)</div>
-        <div style="font-size:12px">Expected after costs: <b>${bnfPaperRupees(n.mean)}</b> · p10 ${bnfPaperRupees(n.p10)} · p90 ${bnfPaperRupees(n.p90)} · P(profit) ${Number.isFinite(n.prob_positive) ? Math.round(n.prob_positive * 100) + '%' : '—'} · LCB ${bnfPaperRupees(n.lcb)}</div>
-        <div style="font-size:12px">Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Stop ${bnfPaperRupees(p.stop_rupees)} · Target ${bnfPaperRupees(p.target_rupees)} · Worst case ${bnfPaperRupees(c.max_loss_rupees)}</div>
+        <div style="font-size:12px"><b>Managed plan</b> (stop / target / thesis exits), after costs: expected <b>${bnfPaperRupees(m.mean_rupees)}</b> · confidence bound (LCB) <b>${bnfPaperRupees(m.lcb_rupees)}</b> · p10 ${bnfPaperRupees(m.p10_rupees)} · target first in ${Number.isFinite(m.prob_target_first) ? Math.round(m.prob_target_first * 100) + '%' : '—'} of paths</div>
+        <div style="font-size:11px;color:var(--text-muted)">If held to the horizon with no stop or target: expected ${bnfPaperRupees(h.mean)} · p10 ${bnfPaperRupees(h.p10)} · p90 ${bnfPaperRupees(h.p90)} · P(profit) ${Number.isFinite(h.prob_positive) ? Math.round(h.prob_positive * 100) + '%' : '—'} (not what this plan does)</div>
+        <div style="font-size:12px">Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Stop ${bnfPaperRupees(p.stop_rupees)} (${bnfPaperCloseLabel(p.stop_close)}) · Target ${bnfPaperRupees(p.target_rupees)} (${bnfPaperCloseLabel(p.target_close)}) · Worst case ${bnfPaperRupees(c.max_loss_rupees)}</div>
+        <div style="font-size:12px">Capital needed ${bnfPaperRupees(mg.capital_rupees)} · broker margin ${Number.isFinite(Number(mg.required_margin_rupees)) && Number(mg.required_margin_rupees) > 0 ? bnfPaperRupees(mg.required_margin_rupees) : 'none (long premium)'}</div>
         <div style="font-size:11px;color:var(--text-muted)">Hard exit by ${e(c.exit_by_ist || '')} · ${e(c.forecast_clock_authorization || '')}</div>
         <div style="font-size:12px;margin-top:4px">Admission: ${e(adm.status || '—')}${adm.reason ? ' · ' + e(adm.reason) : ''}${expired ? ' · this recommendation has expired; wait for the next update' : ''}</div>
         ${tapMsg}
@@ -5818,7 +5827,11 @@ function renderBnfPaperCard() {
     const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}
         ${/^(OPEN|EXIT_PENDING)$/.test(String(p.status)) ?
             `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
-    const actions = (c.position_actions || []).map(a => `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>`).join('');
+    const actions = (c.position_actions || []).map(a => {
+        const ev = a.expiry_evaluation, me = ev && ev.market_exit, st = ev && ev.settlement;
+        const exp = me && st ? `<div style="font-size:11px;color:var(--text-muted)">Expiry hour · close now: ${me.available ? bnfPaperRupees(me.net_rupees) + ' after costs' : e(String(me.reason || 'unavailable'))} · hold to settlement: ${st.available ? bnfPaperRupees(st.hold_net_rupees) + ' (LCB of advantage ' + bnfPaperRupees(st.hold_advantage_lcb_rupees) + ')' : 'not available — ' + e((st.unsupported_reasons || []).join('; '))}</div>` : '';
+        return `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>${exp}`;
+    }).join('');
     const lr = c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
         `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '';
     let body;

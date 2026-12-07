@@ -184,7 +184,13 @@ const r0 = p1.cycle(T0 + 5000);
 const D = r0.decision_id, sig = p1.card().legs_signature;
 text = await show(s, p1);
 check('ENTER card on the ordinary Trade screen shows entry price, exit range, net rupees, stop, target and exact legs',
-  /Enter LONG CE/.test(text) && /Executable entry/.test(text) && /Expected after costs/.test(text) && /Stop/.test(text) && /Target/.test(text) && /64300/.test(text), text.slice(0, 600));
+  /Enter LONG CE/.test(text) && /Executable entry/.test(text) && /Managed plan/.test(text) && /Stop/.test(text) && /Target/.test(text) && /64300/.test(text), text.slice(0, 600));
+check('managed expected value sits with its LCB; terminal values are labelled as held-to-horizon; capital, margin, thesis and close labels are shown',
+  /Managed plan.*expected.*confidence bound \(LCB\)/.test(text) && /If held to the horizon with no stop or target/.test(text) && /not what this plan does/.test(text) &&
+  /Capital needed/.test(text) && /none \(long premium\)/.test(text) && /expected to rise/.test(text) && /close and RECEIVE/.test(text) && /sell to close/.test(text), text.slice(0, 1400));
+const legacy = await s.page.evaluate(() => { const d = document.getElementById('legacy-trade-records'); return d ? { open: d.open, label: d.querySelector('summary').textContent, watch: !!d.querySelector('#watchlist') } : null; });
+check('legacy/manual records are kept but collapsed under a label that says they are not the BNF recommendation',
+  legacy && legacy.open === false && /not the BNF recommendation/.test(legacy.label) && legacy.watch, legacy);
 step('S2_enter', { now: ist(T0 + 5000), decision_id: D, legs_signature: sig, legs: p1.card().legs });
 
 p1.now = T0 + 120000;                                      // a tap 120 s after the poll: the poll's quotes are stale
