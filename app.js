@@ -5714,8 +5714,8 @@ function bnfPaperSaveSettings() {
     }
     budgets.settings_source = 'OWNER_ENTERED_' + new Date().toISOString().slice(0, 10);
     patch.budgets = budgets;
-    const bal = bnfPaperParseField('bnfp-bal', 'Paper account balance', errors);
-    if (bal !== undefined && bal !== null) patch.paper_account = { balance_rupees: bal, source: 'OWNER_CONFIGURED_PAPER_ACCOUNT', as_of_ms: Date.now() };
+    // The Paper account is NOT part of an ordinary save: re-sending it would move its as_of and drop already-booked P&L. It only
+    // changes through the explicit reset below (and the native layer ignores any account in an ordinary save anyway).
     if (errors.length) { STATE.bnfPaperSettingsMsg = { ok: false, lines: errors }; renderBnfPaperCard(); return; }
     const saved = bnfPaperSetSetting(patch);
     const missing = [];
@@ -5726,11 +5726,26 @@ function bnfPaperSaveSettings() {
     renderBnfPaperCard();
 }
 
+function bnfPaperResetAccount() {
+    const bridge = nativeBridge();
+    const v = bnfPaperParseField('bnfp-reset-bal', 'New Paper account balance', []);
+    if (!bridge || typeof bridge.resetBnfPaperAccount !== 'function') { STATE.bnfPaperSettingsMsg = { ok: false, lines: ['Account reset is not available in this build.'] }; renderBnfPaperCard(); return; }
+    if (v === undefined || v === null) { STATE.bnfPaperSettingsMsg = { ok: false, lines: ['New Paper account balance: enter a number.'] }; renderBnfPaperCard(); return; }
+    if (!window.confirm('Set the Paper account to ' + bnfPaperRupees(v) + ' as of now?\n\nEnter your CURRENT total (gains and losses already booked included). Closed positions up to now are NOT added again; later closes are. Reserved capital for open positions is unaffected.')) return;
+    const r = safeParseNB(bridge.resetBnfPaperAccount(v), {}) || {};
+    STATE.bnfPaperSettingsMsg = r.ok ? { ok: true, lines: ['Paper account set to ' + bnfPaperRupees(v) + ' as of now.'] } : { ok: false, lines: ['Not reset: ' + (r.reason || 'unknown')] };
+    renderBnfPaperCard();
+}
+
 function bnfPaperSettingsForm() {
     const cur = readNativeJson('getBnfPaperSettings', {}) || {};
     const b = cur.budgets || {};
     const f = (id, label, v) => `<label style="font-size:11px;display:block;margin-top:4px">${label}
         <input id="${id}" type="number" min="0" step="any" value="${v == null ? '' : escapeHtml(String(v))}" style="width:130px;margin-left:6px"></label>`;
+    const acct = cur.paper_account;
+    const card0 = bnfPaperCardView();
+    const k0 = card0 && card0.capital && card0.capital.basis === 'PAPER_ACCOUNT_BALANCE' ? card0.capital : null;
+    const acctLine = acct ? `stated ${bnfPaperRupees(acct.balance_rupees)} as of ${acct.as_of_ms ? new Date(acct.as_of_ms).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : 'unknown time'}${k0 ? ` · booked since ${bnfPaperRupees(k0.realized_since_rupees)} → available ${bnfPaperRupees(k0.available_rupees)}` : ''}` : 'not set (enter your current total to start)';
     const m = STATE.bnfPaperSettingsMsg;
     const msg = m ? `<div style="font-size:11px;margin-top:4px;color:${m.ok ? '#16a34a' : '#dc2626'}">${m.lines.map(escapeHtml).join('<br>')}</div>` : '';
     return `<details ${m ? 'open' : ''} style="margin-top:8px"><summary style="font-size:12px;cursor:pointer">Paper limits and inputs (owner settings)</summary>
@@ -5741,7 +5756,11 @@ function bnfPaperSettingsForm() {
         ${f('bnfp-loss', 'Max planned loss ₹', b.max_loss_budget_rupees)}
         ${f('bnfp-worst', 'Max worst-case loss ₹', b.max_worst_case_loss_rupees)}
         ${f('bnfp-port', 'Portfolio max loss ₹', b.portfolio_max_loss_rupees)}
-        ${f('bnfp-bal', 'Paper account balance ₹ (used when broker funds are not read)', cur.paper_account ? cur.paper_account.balance_rupees : '')}
+        <div style="font-size:11px;margin-top:8px"><b>Paper account</b>: ${acctLine}</div>
+        <label style="font-size:11px;display:block;margin-top:4px">Reset to current total ₹
+            <input id="bnfp-reset-bal" type="number" min="0" step="any" style="width:130px;margin-left:6px"></label>
+        <button onclick="bnfPaperResetAccount()" style="margin-top:4px;padding:3px 10px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Reset Paper account…</button>
+        <div style="font-size:11px;color:var(--text-muted)">Saving limits never changes the account. A reset restates your current total; earlier closes are not added again.</div>
         <label style="font-size:11px;display:block;margin-top:6px"><input id="bnfp-auto" type="checkbox" ${cur.auto_admit_paper_entries ? 'checked' : ''}> Auto-admit recommendations (Paper only)</label>
         <button onclick="bnfPaperSaveSettings()" style="margin-top:6px;padding:4px 12px;font-size:12px;border:1px solid var(--border);background:transparent;border-radius:6px">Save</button>
         ${msg}

@@ -84,7 +84,18 @@ class Phone {
     switch (method) {
       case 'getBnfPaperCard': return fs.existsSync(path.join(this.dir, 'bnf_paper_card_v1.json')) ? fs.readFileSync(path.join(this.dir, 'bnf_paper_card_v1.json'), 'utf8') : 'null';
       case 'getBnfPaperSettings': return this.settings();
-      case 'setBnfPaperSettings': JSON.parse(args[0]); fs.writeFileSync(this.settingsPath, args[0]); return true;
+      // TEST MIRROR of BnfPaperSettings.kt (JVM-tested there): an ordinary save keeps the stored account; only the explicit reset moves it.
+      case 'setBnfPaperSettings': {
+        const inc = JSON.parse(args[0]), cur = JSON.parse(this.settings()); delete inc.paper_account;
+        if (cur.paper_account) inc.paper_account = cur.paper_account;
+        fs.writeFileSync(this.settingsPath, JSON.stringify(inc)); return true;
+      }
+      case 'resetBnfPaperAccount': {
+        const v = Number(args[0]); if (!Number.isFinite(v) || v < 0) return JSON.stringify({ ok: false, reason: 'BALANCE_INVALID' });
+        const cur = JSON.parse(this.settings()), prev = cur.paper_account ? { ...cur.paper_account } : null; if (prev) delete prev.previous;
+        cur.paper_account = { balance_rupees: v, as_of_ms: this.now, source: 'OWNER_CONFIGURED_PAPER_ACCOUNT', ...(prev ? { previous: prev } : {}) };
+        fs.writeFileSync(this.settingsPath, JSON.stringify(cur)); return JSON.stringify({ ok: true, paper_account: cur.paper_account });
+      }
       case 'requestBnfPaperAdmission': {                         // returns at once: durable PENDING; the worker does the rest
         const out = py(`import bnf_paper_entry_v1 as e\nprint(e.admit_register_json(a[0], json.dumps({'decision_id': a[1], 'legs_signature': a[2]}), a[3]))`,
           [this.dir, args[0], args[1], this.now]);
@@ -170,12 +181,18 @@ check('rate provenance is retained', JSON.parse(p1.settings()).rate_provenance =
 await s.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
 await s.page.fill('#bnfp-rate', ''); await s.page.fill('#bnfp-rate-prov', '');
 await s.page.fill('#bnfp-loss', '20000'); await s.page.fill('#bnfp-worst', '60000'); await s.page.fill('#bnfp-port', '120000');
-await s.page.fill('#bnfp-bal', '2000000');
 await s.page.click('#bnf-paper-card >> text=Save');
-const saved = JSON.parse(p1.settings());
-check('owner form saved rate, provenance, the four limits and the Paper balance through the bridge',
+let saved = JSON.parse(p1.settings());
+check('owner form saved rate, provenance and the four limits; an ordinary save did NOT create a Paper account',
   saved.rate === 0 && saved.rate_provenance === 'SYNTHETIC_ZERO_RATE_TEST' && saved.budgets.max_loss_budget_rupees === 20000 &&
-  saved.budgets.max_per_trade_capital_rupees === 500000 && saved.paper_account.balance_rupees === 2000000, saved);
+  saved.budgets.max_per_trade_capital_rupees === 500000 && saved.paper_account === undefined, saved);
+// the account is stated through its own explicit control (native clock stamps as_of)
+p1.now = T0 + 1000;
+await s.page.fill('#bnfp-reset-bal', '2000000');
+s.page.once('dialog', d => d.accept());
+await s.page.click('#bnf-paper-card >> text=Reset Paper account');
+saved = JSON.parse(p1.settings());
+check('explicit reset stored the balance with the native as_of', saved.paper_account.balance_rupees === 2000000 && saved.paper_account.as_of_ms === T0 + 1000, saved.paper_account);
 // the app's other inputs (exposure, funds) arrive from their own sources, not this form: labelled here
 fs.writeFileSync(p1.settingsPath, JSON.stringify({ ...saved, external_open_risk_rupees: 0, external_open_risk_source: 'LABELLED_TEST_NO_OPEN_MANUAL_PAPER',
   strikes_each_side: 4, auto_admit_paper_entries: false }));
@@ -414,6 +431,43 @@ check('one admission and one close uploaded; unsent rows were visible while the 
   p6.sent.filter(k => k === 'admission__' + D6).length === 1 && p6.sent.filter(k => k === 'close__' + D6).length === 1, p6.sent);
 step('S14_hedged_manual_close', { plan_id: D6, reserved_before: reserved6, sent: p6.sent });
 await s.ctx.close();
+
+// ================================ scenario 7: the Paper account survives unrelated saves (reproduced defect) ==================
+// Account 250,000 stated at t=1000; a 5,000 loss closes at t=2000 -> 245,000 free. Saving ONLY a risk limit at t=3000 must keep
+// that (the defect re-stamped as_of and returned 250,000). Real UI -> bridge mirror -> settings file -> real Python capital_state.
+const p7 = new Phone('account'); p7.setup(); p7.now = 1000; active = p7;
+let s7 = await openScreen(p7);
+fs.writeFileSync(p7.settingsPath, JSON.stringify({ rate: 0, rate_provenance: 'LABELLED_TEST', budgets: { max_loss_budget_rupees: 20000 } }));
+await show(s7, p7);
+await s7.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s7.page.fill('#bnfp-reset-bal', '250000'); s7.page.once('dialog', d => d.accept());
+await s7.page.click('#bnf-paper-card >> text=Reset Paper account');
+const CLOSED7 = [{ plan_id: 'P1', status: 'CLOSED', close: { net_rupees: -5000, closed_ms: 2000 } }];
+const cap = (now) => JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(json.dumps(e.capital_state(json.loads(a[0]), json.loads(a[1]), a[2])))`, [p7.settings(), JSON.stringify(CLOSED7), now]));
+check('account stated: 250,000 at t=1000 and a 5,000 loss at t=2000 gives 245,000 free', cap(2500).free_rupees === 245000 && cap(2500).realized_since_rupees === -5000, cap(2500));
+p7.now = 3000; await s7.page.evaluate(ms => { window.__nowMs = ms; }, 3000);
+await s7.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s7.page.fill('#bnfp-worst', '60000');                                                   // an UNRELATED limit; every other field untouched
+await s7.page.click('#bnf-paper-card >> text=Save');
+check('after saving only a risk limit at t=3000: balance and as_of are unchanged and free capital is still 245,000',
+  JSON.parse(p7.settings()).paper_account.as_of_ms === 1000 && JSON.parse(p7.settings()).paper_account.balance_rupees === 250000 &&
+  JSON.parse(p7.settings()).budgets.max_worst_case_loss_rupees === 60000 && cap(3500).free_rupees === 245000, { s: JSON.parse(p7.settings()), cap: cap(3500) });
+await s7.page.reload(); await s7.page.waitForFunction(() => typeof renderBnfPaperCard === 'function');                 // rerender / restart of the screen
+await show(s7, p7);
+await s7.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s7.page.click('#bnf-paper-card >> text=Save');                                                                // a Save with nothing edited
+check('a rerender + empty Save keeps the account (restart-safe)', JSON.parse(p7.settings()).paper_account.as_of_ms === 1000 && cap(3600).free_rupees === 245000, cap(3600));
+// explicit reset to the owner's CURRENT total: booked P&L is inside the stated number and is not added again; a LATER close is
+p7.now = 4000; await s7.page.evaluate(ms => { window.__nowMs = ms; }, 4000);
+await s7.page.evaluate(() => { document.querySelectorAll('#bnf-paper-card details').forEach(d => { d.open = true; }); });
+await s7.page.fill('#bnfp-reset-bal', '245000'); s7.page.once('dialog', d => d.accept());
+await s7.page.click('#bnf-paper-card >> text=Reset Paper account');
+CLOSED7.push({ plan_id: 'P2', status: 'CLOSED', close: { net_rupees: 1200, closed_ms: 5000 } });
+const a7 = JSON.parse(p7.settings()).paper_account;
+check('explicit reset: 245,000 at t=4000 (the 2,000 close is not double counted), a later +1,200 close is added, previous account kept',
+  a7.as_of_ms === 4000 && a7.previous.balance_rupees === 250000 && cap(5500).available_rupees === 246200 && cap(5500).realized_since_rupees === 1200, { a7, cap: cap(5500) });
+step('S15_paper_account', { stated: a7, free_after_unrelated_save: 245000 });
+await s7.ctx.close();
 
 await browser.close(); server.close();
 fs.writeFileSync(OUT, JSON.stringify({ generated_for: 'BNF Paper N2 integration trace', inputs: 'REAL Dec-4 broker captures; SYNTHETIC forecast artifacts, rate, limits, moves (labelled)', trace }, null, 1));
