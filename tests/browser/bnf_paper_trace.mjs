@@ -33,7 +33,7 @@ function py(code, args = []) {
 class Phone {
   constructor(label) {
     this.label = label; this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bnf_trace_' + label + '_'));
-    this.settingsPath = path.join(this.dir, 'owner_settings.json'); this.now = 0; this.sinkMode = 'ok'; this.deferred = []; this.quoteOpts = {}; this.refreshes = 0;
+    this.settingsPath = path.join(this.dir, 'owner_settings.json'); this.now = 0; this.sinkMode = 'ok'; this.serverVerdict = { status: 'ADMITTED' }; this.deferred = []; this.quoteOpts = {}; this.refreshes = 0;
     this.sink = new Map(); this.sent = [];
   }
   settings() { try { return fs.readFileSync(this.settingsPath, 'utf8'); } catch { return '{}'; } }
@@ -45,7 +45,8 @@ class Phone {
     py(`from bnf_device_fixture import fixture_records, shifted_quote_records, write_device_files\nwrite_device_files(a[0], shifted_quote_records(fixture_records(), a[1], a[2], **a[3]))\nprint('ok')`,
        [this.dir, base, newMs, extra]);
   }
-  cycle(now) { this.now = now; return JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(e.cycle_json(a[0], a[1], a[2]))`, [this.dir, this.settings(), now])); }
+  // Mirrors MarketWatchService: onPoll() then flushOutbox() in the same tick (the card is refreshed by each verdict).
+  cycle(now) { this.now = now; const r = JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(e.cycle_json(a[0], a[1], a[2]))`, [this.dir, this.settings(), now])); this.flush(); return r; }
   card() { try { return JSON.parse(fs.readFileSync(path.join(this.dir, 'bnf_paper_card_v1.json'), 'utf8')); } catch { return null; } }
   overview() { return JSON.parse(py(`import bnf_paper_entry_v1 as e, bnf_decision_plan_v1 as p\nprint(json.dumps(p.plan_overview(e.store_dir(a[0]))))`, [this.dir])); }
   pending() { return JSON.parse(py(`import bnf_sync_outbox_v1 as o\nprint(o.pending_json(a[0]))`, [this.dir])).rows; }
@@ -56,6 +57,11 @@ class Phone {
       if (this.sinkMode !== 'ok') { py(`import bnf_sync_outbox_v1 as o\nprint(o.mark_failed_json(a[0], a[1], a[2], a[3]))`, [this.dir, row.key, 'NETWORK_' + this.sinkMode, this.now]); failed++; break; }
       const k = `A|${row.decision_id}|${row.kind}`, body = JSON.stringify(row.body);
       if (this.sink.has(k) && this.sink.get(k) !== body) throw new Error('sink: immutable payload violated ' + k);
+      if (row.kind === 'admission' && this.serverVerdict) {
+        // Mirrors the coordinator: the server's atomic answer is applied to the plan by the SAME Python function; only then is the row acked
+        const verdict = JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(e.apply_admission_result_json(a[0], a[1], a[2], a[3]))`, [this.dir, row.decision_id, JSON.stringify(this.serverVerdict), this.now]));
+        if (verdict.action !== 'ACK') { failed++; break; }
+      }
       this.sink.set(k, body); this.sent.push(row.key);
       py(`import bnf_sync_outbox_v1 as o\nprint(o.ack_json(a[0], a[1]))`, [this.dir, row.key]); sent++;
       // Mirrors the coordinator: the server stored THIS close, so it stops being provisional (capital released, outcome realized)
@@ -224,24 +230,32 @@ p1.drain();                                                // the background wor
 check('the worker fetched FRESH quotes at tap time (>90 s after the poll)', p1.refreshes === 1, p1.refreshes);
 text = await show(s, p1);
 let ov = p1.overview();
-check('tap admitted exactly the shown decision: position id == decision id', ov.length === 1 && ov[0].plan_id === D, ov);
-check('screen now shows HOLD', /HOLD/.test(text), text.slice(0, 300));
+check('tap requested exactly the shown decision: id == decision id, and with the server unreachable it is a PENDING REQUEST, not a position',
+  ov.length === 1 && ov[0].plan_id === D && ov[0].status === 'ADMISSION_PENDING', ov);
+check('screen says the entry is waiting for the server, is not HOLD, and offers no Close now', /waiting for the server/i.test(text) && !/HOLD/.test(text) &&
+  (await s.page.$('#bnf-paper-card >> text=Close now')) === null, text.slice(0, 400));
+check('capital is held for the request and the evening review counts nothing yet', p1.card().capital.reserved_rupees > 0 &&
+  JSON.parse(py(`import bnf_paper_entry_v1 as e\nprint(json.dumps(e.review_outcomes(a[0], '2026-12-04')[0]))`, [p1.dir])).length === 0, p1.card().capital);
 step('S3_admitted', { now: ist(p1.now), decision_id: D, plan_id: ov[0].plan_id, status: ov[0].status });
 
 // interrupted upload: the flush after the tap failed -> rows stay queued
 let f = { remaining: p1.pending().length };
-check('interrupted upload: rows stay queued with attempts recorded, nothing acked', f.remaining >= 2 && p1.pending()[0].attempts >= 1 && p1.sent.length === 0, { f, sent: p1.sent });
+check('interrupted upload: the admission row stays queued with its attempt recorded (the recommendation had already reached the server)', f.remaining === 1 && p1.pending()[0].kind === 'admission' && p1.pending()[0].attempts >= 1 && p1.sent.every(k => k.startsWith('decision__')), { f, sent: p1.sent });
 step('S4_upload_interrupted', { pending_keys: p1.pending().map(r => r.key), attempts: p1.pending().map(r => r.attempts) });
 
 // restart: the WebView and the app process die; state lives on disk
 await s.ctx.close();
 s = await openScreen(p1);
 text = await show(s, p1);
-check('after restart the same position is still HOLD with the same identity', /HOLD/.test(text) && p1.overview()[0].plan_id === D, text.slice(0, 300));
+check('after restart the SAME request is still pending with the same identity (nothing opened by the restart)', /waiting for the server/i.test(text) && !/HOLD/.test(text) &&
+  p1.overview()[0].plan_id === D && p1.overview()[0].status === 'ADMISSION_PENDING', text.slice(0, 300));
 p1.sinkMode = 'ok';
 f = p1.flush();
+text = await show(s, p1);
+check('after the server accepts, the screen shows HOLD for the same identity and the position is OPEN (one local transition)',
+  /HOLD/.test(text) && p1.overview()[0].status === 'OPEN' && p1.overview()[0].plan_id === D && (await s.page.$('#bnf-paper-card >> text=Close now')) !== null, text.slice(0, 300));
 const keysSent = p1.sent.filter(k => k.endsWith(D));
-check('retry after restart sends each row once; exactly one admission', f.sent >= 2 && keysSent.filter(k => k.startsWith('admission__')).length === 1, { f, keysSent });
+check('retry after restart sends each row once; exactly one admission', f.sent >= 1 && keysSent.filter(k => k.startsWith('admission__')).length === 1, { f, keysSent });
 f = p1.flush();
 check('a further flush sends nothing (acked rows are gone)', f.sent === 0 && f.remaining === 0, f);
 step('S5_restart_retry', { sent_keys: p1.sent });

@@ -5852,8 +5852,10 @@ function renderBnfPaperCard() {
         const exp = me && st ? `<div style="font-size:11px;color:var(--text-muted)">Expiry hour · close now: ${me.available ? bnfPaperRupees(me.net_rupees) + ' after costs' : e(String(me.reason || 'unavailable'))} · hold to settlement: ${st.available ? bnfPaperRupees(st.hold_net_rupees) + ' (LCB of advantage ' + bnfPaperRupees(st.hold_advantage_lcb_rupees) + ')' : 'not available — ' + e((st.unsupported_reasons || []).join('; '))}</div>` : '';
         return `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>${exp}`;
     }).join('');
-    const lr = c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
-        `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '';
+    const waitingServer = c.last_request && c.last_request.status === 'PENDING' && c.last_request.reason === 'AWAITING_SERVER_ADMISSION' ?
+        `<div style="font-size:12px;margin-top:4px;color:#b45309">Entry requested - waiting for the server to accept it. It is not a position yet; nothing is monitored or exited until it is accepted, and it expires if the server does not accept it in time.</div>` : '';
+    const lr = waitingServer || (c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
+        `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '');
     let body;
     if (c.state === 'SETTLEMENT') {
         const pend = (c.position_actions || []).find(a => a.action === 'SETTLEMENT_PENDING') || {};
@@ -6293,7 +6295,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.123', build: 554, app_js_v: 1418 };
+const M0_PWA_IDENTITY = { version: '2.6.124', build: 555, app_js_v: 1419 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -7841,8 +7843,8 @@ function renderAll(snapshot = null) {
         }
         if (snap.latestPoll && Object.keys(snap.latestPoll).length) STATE.live = snap.latestPoll;
         refreshBrainData(snap);  // F.2: keep bd fresh for all render functions
-        try { renderBnfPaperCard(); } catch (e) { console.warn('[BNF-PAPER] card render failed:', e?.message || e); }
         try { renderEvExperiment(); applyRuleBFills(); } catch (e) { console.warn('[EV12] render failed:', e?.message || e); }
+        try { renderBnfPaperCard(); } catch (e) { console.warn('[BNF-PAPER] card render failed:', e?.message || e); }
         try { renderEvControl(); } catch (e) { console.warn('[EV12] control render failed:', e?.message || e); }
         try { renderResearchCollector(); } catch (e) { console.warn('[M0] research render failed:', e?.message || e); }
         try { renderC1Pilot(); } catch (e) { console.warn('[C1] pilot render failed:', e?.message || e); }
