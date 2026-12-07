@@ -7659,7 +7659,10 @@ function renderSessionEvidenceShortcut() {
 function renderReviewInputs(latest) {
     const i = latest && latest.inputs;
     if (!i) return '<div style="font-size:10px;color:var(--text-muted)">Inputs: provenance not recorded (older build)</div>';
-    return `<div style="font-size:10px;color:var(--text-muted)">Inputs: manual trades ${iaEsc(i.manual_status)} (${iaEsc(i.manual_trade_rows)} rows, ${iaEsc(i.trades_source)}) · local single-leg outcomes ${iaEsc(i.single_leg_outcome_rows)} rows</div>`;
+    // Handoff 2026-12-07: the BNF Paper plan store is a declared review input. Said literally: its read status, the rows it contributed,
+    // any manual copy of the same position that was dropped (one position = one row), and whether the index-authority history was there.
+    const bnf = i.bnf_plan_store_status == null ? '' : ` · BNF Paper plans ${iaEsc(i.bnf_plan_store_status)} (${iaEsc(i.bnf_plan_rows ?? 0)} rows${(i.bnf_manual_duplicates_dropped || []).length ? ', ' + i.bnf_manual_duplicates_dropped.length + ' manual duplicate(s) dropped' : ''})${i.authority_history_status && i.authority_history_status !== 'READ' ? ' · authority history ' + iaEsc(i.authority_history_status) : ''}`;
+    return `<div style="font-size:10px;color:var(--text-muted)">Inputs: manual trades ${iaEsc(i.manual_status)} (${iaEsc(i.manual_trade_rows)} rows, ${iaEsc(i.trades_source)}) · local single-leg outcomes ${iaEsc(i.single_leg_outcome_rows)} rows${bnf}</div>`;
 }
 // R8 (Codex R7 s3): per index, per policy/version segment; actual Paper and hypothetical kept apart; unknown
 // stays unknown; long premium and short margin denominators shown separately; never a combined NF/BNF score.
