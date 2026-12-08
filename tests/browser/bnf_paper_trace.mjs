@@ -488,6 +488,23 @@ check('explicit reset: 245,000 at t=4000 (the 2,000 close is not double counted)
 step('S15_paper_account', { stated: a7, free_after_unrelated_save: 245000 });
 await s7.ctx.close();
 
+// ================================ scenario 16: the 8 Dec 2026 live incident -- restore gated because the account session is missing ============
+// A clean phone (no Paper record) whose owner-scoped readback failed with NO_SESSION. The card must say WHY, must not claim the market data is
+// absent, and must not show a candidate count. (The phone setup here deliberately skips the `apply_rows` that other scenarios use to open the gate.)
+const p16 = new Phone('gated');
+py(`from bnf_device_fixture import write_device_files\nimport bnf_paper_entry_v1 as e, test_bnf_paper_cycle_v1 as t, bnf_paper_restore_v1 as r\nwrite_device_files(a[0])\nr.record_failure(a[0], 'NO_SESSION:APP_SIGN_IN_REQUIRED', a[1])\nprint('ok')`, [p16.dir, T0 - 1000]);
+fs.writeFileSync(p16.settingsPath, JSON.stringify({ rate: 0.061081, rate_provenance: 'RBI 91-day T-bill cutoff yield, 2026-12-02', budgets: { max_loss_budget_rupees: 50000, max_worst_case_loss_rupees: 50000, portfolio_max_loss_rupees: 100000 }, external_open_risk_rupees: 0 }));
+const s16 = await openScreen(p16);
+p16.cycle(T0);
+const t16 = await show(s16, p16);
+const c16 = p16.card();
+check('gated: the card says candidates were NOT evaluated and names the sign-in cause', /Candidates were not evaluated/.test(t16) && /not signed in/i.test(t16), t16.slice(0, 700));
+check('gated: no fake "1 candidates" count', !/\d+ candidates\)/.test(t16), t16.slice(0, 700));
+check('gated: the real market inputs are reported as read (not MISSING)', c16.inputs.broker_captures.status === 'OK' && c16.evaluation.contract_states_built > 0, c16.inputs.broker_captures);
+check('gated: no recommendation and no plan was created', c16.action === 'WAIT' && p16.overview().length === 0, c16.action);
+step('S16_gated_no_session', { binding: c16.binding_reason, evaluation: c16.evaluation, restore: c16.restore });
+await s16.ctx.close();
+
 await browser.close(); server.close();
 fs.writeFileSync(OUT, JSON.stringify({ generated_for: 'BNF Paper N2 integration trace', inputs: 'REAL Dec-4 broker captures; SYNTHETIC forecast artifacts, rate, limits, moves (labelled)', trace }, null, 1));
 console.log(failures ? `${failures} FAILED` : 'ALL PASSED'); process.exit(failures ? 1 : 0);

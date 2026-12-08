@@ -5875,6 +5875,7 @@ function renderBnfPaperCard() {
         const why = (c.why || []).map(w => `<li>${e(w)}</li>`).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
+            ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
     el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${lr}${positions}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
@@ -6295,7 +6296,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.124', build: 555, app_js_v: 1419 };
+const M0_PWA_IDENTITY = { version: '2.6.125', build: 556, app_js_v: 1420 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
