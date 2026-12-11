@@ -132,7 +132,7 @@ test('lock: only a native morning record for today is a lock; restored drafts ca
 });
 
 test('app.js wiring: card, lock, summary, saves and restore use the b507 authority', () => {
-  assert.match(src, /\$\{b507RenderOvernightCard\(b507OvernightCardModel\(bd, b507ReadNativeInputState/);
+  assert.match(src, /const overnight = b507OvernightCardModel\(bd, b507ReadNativeInputState/);
   assert.match(src, /b507CheckedAck\(morningResult, 'morning'\)/);
   assert.match(src, /b507CheckedAck\(nativeResult, 'evening'\)/);
   assert.match(src, /if \(st\) return b507MorningLockedToday\(st, API\.todayIST\(\)\)/);

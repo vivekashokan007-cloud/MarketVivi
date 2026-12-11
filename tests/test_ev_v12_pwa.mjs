@@ -85,5 +85,5 @@ test('capital excludes open experiment risk; trade card shows Rule B label; rend
   assert.match(src, /isEvRuleBTrade\(t\)\n\s+\? `<span class="mode-tag mode-swing">EXPERIMENT · \$\{ev12Escape\(ev12PlannedExitLabel\(t\)\)\}/);
   assert.match(src, /refreshBrainData\(snap\);[^\n]*\n\s+try \{ renderEvExperiment\(\); applyRuleBFills\(\); \}/);
   const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(index, /<div id="ev12-card"><\/div>\s*<div id="watchlist">/);
+  assert.doesNotMatch(index, /id="ev12-card"|id="watchlist"/);
 });

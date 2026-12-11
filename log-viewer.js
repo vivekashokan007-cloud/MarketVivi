@@ -217,6 +217,11 @@
     if (container.querySelector('.lv-header')) return;
     container.innerHTML = `
       <div class="lv-header">
+        <div class="lv-export-row" style="flex-wrap:wrap;margin:0 0 8px">
+          <button class="lv-btn" id="lvExportCsv">Export Logs CSV</button>
+          <button class="lv-btn" id="lvShare">Share Logs</button>
+          <button class="lv-btn" id="lvEvidence">Session Evidence</button>
+        </div>
         <div class="lv-mode-row">
           <span class="lv-mode-badge lv-mode-uninitialized" id="lvModeBadge">…</span>
           <span class="lv-count" id="lvCount">0 entries</span>
@@ -236,14 +241,14 @@
         </div>
         <div class="lv-actions-row">
           <button class="lv-btn" id="lvRefresh">↻ Refresh</button>
-          <button class="lv-btn" id="lvShare">⇪ Share</button>
+          <button class="lv-btn" id="lvExportTxt">TXT file</button>
           <button class="lv-btn lv-btn-danger" id="lvClear">🗑 Clear</button>
         </div>
-        <div class="lv-export-row">
-          <button class="lv-btn" id="lvExportTxt">TXT file</button>
-          <button class="lv-btn" id="lvExportCsv">CSV file</button>
-        </div>
+
       </div>
+      <details id="bnf-evidence-drawer" class="section" style="background:var(--bg-card,#fff);color:var(--text-primary,#222)"><summary>📦 Session evidence by IST date</summary><div id="session-evidence"></div></details>
+      <details class="section" style="background:var(--bg-card,#fff);color:var(--text-primary,#222)"><summary>Capture settings (advanced)</summary><div id="c1-capture"></div><div id="research-m0"></div><div id="close-open-capture"></div></details>
+      <div id="bnf-log-details" style="background:var(--bg-card,#fff);color:var(--text-primary,#222)">${typeof bnfLogsDetailsHtml === 'function' ? bnfLogsDetailsHtml() : ''}</div>
       <div class="lv-pull-indicator" id="lvPullIndicator">Pull to refresh</div>
       <div class="lv-list" id="lvList">
         <div class="lv-empty">No logs yet. Pull down to refresh or wait for activity.</div>
@@ -266,8 +271,14 @@
     },
 
     init() {
-      if (!document.getElementById('tab-logs')) injectDom();
+      if (!document.querySelector('#tab-logs .lv-header')) injectDom();
 
+      if (typeof renderC1Pilot === 'function') renderC1Pilot();
+      if (typeof renderResearchCollector === 'function') renderResearchCollector();
+      if (typeof renderCloseOpenCapture === 'function') renderCloseOpenCapture();
+      if (typeof renderSessionEvidence === 'function') renderSessionEvidence();
+      const details = document.getElementById('bnf-log-details');
+      if (details && typeof bnfLogsDetailsHtml === 'function') details.innerHTML = bnfLogsDetailsHtml();
       if (this.state.mounted) {
         this.updateModeBadge();
         this.refresh();
@@ -287,6 +298,7 @@
       }
       this.updateModeBadge();
       this.refresh();
+      if (typeof renderSessionEvidence === 'function') renderSessionEvidence();
     },
 
     unmount() {
@@ -314,6 +326,7 @@
         if (el) el.addEventListener('click', fn);
       };
 
+      onClick('lvEvidence', () => { if (typeof bnfOpenLogEvidence === 'function') bnfOpenLogEvidence(); });
       onClick('lvRefresh', () => this.refresh());
       onClick('lvShare',   () => this.share());
       onClick('lvExportTxt', () => this.exportFile('txt'));

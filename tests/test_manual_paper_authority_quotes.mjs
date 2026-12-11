@@ -55,12 +55,10 @@ test('stale brain blocks manual Paper; managed freshness block remains visible w
   const html=c.renderAuthorityCandidateCard(x);assert.match(html,/Managed admission blocked: FRESHNESS_UNVERIFIED:EXCHANGE_TIMESTAMP_MISSING/);
   assert.match(html,/Manual Paper test/);assert.match(html,/does not authorize managed or broker execution/);
 });
-test('chart uses its snapshot index authority; stale authority is unavailable and legacy chart retains its old badge',()=>{
-  const c=context(),snapshot={pollHistory:[0,1,2].map(i=>({t:`13:${30+i*5}`,nfSpot:23200+i,bnfSpot:54600-i,vix:15.9})),openTrades:[],
-    brainResult:{direction_authority:{active:'index_direction_v1'},by_index:{BNF:{direction:{value:'BEAR'},regime:{value:'TREND_DOWN'}},NF:{direction:{value:'NEUTRAL'},regime:{value:'RANGE'}}}}};
-  assert.match(c.renderIntradayChart('BNF',snapshot),/BEAR · TREND_DOWN/);
-  assert.doesNotMatch(c.renderIntradayChart('BNF',snapshot),/>RANGE</);
-  assert.match(c.renderIntradayChart('NF',snapshot),/BEAR · TREND_DOWN/);
-  c.brainFreshnessStatus=()=>({fresh:false});assert.match(c.renderIntradayChart('BNF',snapshot),/>UNAVAILABLE</);
-  snapshot.brainResult={};assert.match(c.renderIntradayChart('BNF',snapshot),/>RANGE</);
+test('observed BNF chart stays independent of the retired regime authority',()=>{
+ const c=context(),snapshot={pollHistory:[0,1,2].map(i=>({t:`13:${30+i*5}`,bnfSpot:54600-i,vix:15.9})),openTrades:[],
+ brainResult:{direction_authority:{active:'index_direction_v1'},by_index:{BNF:{direction:{value:'BEAR'},regime:{value:'TREND_DOWN'}}}}};
+ const chart=c.renderIntradayChart('BNF',snapshot);
+ assert.match(chart,/<svg/);assert.doesNotMatch(chart,/TREND_DOWN|>RANGE<|>UNAVAILABLE</);
+ c.brainFreshnessStatus=()=>({fresh:false});assert.equal(c.renderIntradayChart('BNF',snapshot),chart);
 });

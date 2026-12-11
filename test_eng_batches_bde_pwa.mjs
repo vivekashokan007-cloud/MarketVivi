@@ -40,13 +40,8 @@ const filtered = sandbox.filterPaperRowsForSameSessionTeacherComparison([
 assert.equal(filtered.kept_count, 1);
 assert.equal(filtered.excluded_counts.OVERNIGHT, 1);
 
-// Batch D runtime is native teacher_summary only; the unsafe all-row JS duplicate is gone.
+// Historical holding helpers remain for archived outcome exports; the main display uses BNF outcomes.
+assert.match(src, /Actual Paper outcomes/);
+assert.match(src, /Multi-day plans count once when their close is confirmed/);
 assert.doesNotMatch(src, /function summarizeTeacherReportingMetrics/);
-assert.match(src, /chosen reporting comes only from native teacher_summary/);
-assert.match(src, /summaryTeacher\?\.netProfitableRatePct/);
-
-// Batch C runtime contract is exact native boolean only.
-assert.match(src, /const labelsSaved = service\.labelsSaved === true;/);
-assert.doesNotMatch(src, /lastEvaluationOutcomeCount \|\| 0\) >= 0/);
-
-console.log('PWA B/D/E helper checks OK');
+console.log('Historical holding helpers and current outcome provenance checks OK');

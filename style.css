@@ -1649,3 +1649,17 @@ body.dark .traj-row { border-bottom-color: #2D2D40; }
 .ia-v2 .ia-action-reason { margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ia-v2 .ia-details { margin-top: 6px; border-top: 1px solid var(--border); padding-top: 6px; }
 .ia-v2 .ia-details-actions { margin-top: 6px; }
+
+/* b560: familiar six-tab display, long identities and compact Paper details. */
+.brain-card, .section { overflow-wrap:anywhere; }
+.brain-card p { margin:8px 0; line-height:1.5; }
+.brain-card table { width:100%; table-layout:fixed; }
+.brain-card td { vertical-align:top; overflow-wrap:anywhere; padding-right:6px; }
+#bnf-managed-positions small { color:var(--text-muted); }
+#bnf-connections .input-field { width:100%; margin:6px 0; box-sizing:border-box; }
+#bnf-log-details .section, #bnf-evidence-drawer { margin:6px 8px; }
+#tab-logs details { flex-shrink:0; }
+
+#bnf-paper-card, #position, #ml-content, #market-content, #oi-content { overflow-wrap:anywhere; min-width:0; }
+#bnf-paper-card table { width:100%; table-layout:fixed; }
+#bnf-paper-card input { max-width:100%; box-sizing:border-box; }

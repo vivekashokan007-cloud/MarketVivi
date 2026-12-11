@@ -31,9 +31,9 @@ const okBridge = (calls, used = d => d, extra = {}) => ({ exportSessionEvidence:
   return JSON.stringify({ ok: true, status: 'OK', bytes: 2048, sha256: 'feedfacecafebeef00', session_date_used: u, session_date_requested: d,
     fileName: `mr_session_evidence_${u}.json`, parts: { authority_doc: { status: 'MISSING' }, learning_ledger: { status: 'PRESENT' }, logs: { status: 'TRUNCATED' }, daily_review_doc: { status: 'PRESENT' } }, ...extra }); } });
 
-test('section is rendered by renderAll on the Trade tab, outside the live verdict branch, with a Market shortcut', () => {
-  assert.match(html, /id="tab-strategies">[\s\S]*?<div id="session-evidence"><\/div>/);
-  assert.match(html, /id="tab-market">[\s\S]*?<div id="session-evidence-shortcut"><\/div>[\s\S]*?<!-- TAB 2: OI -->/);
+test('section is rendered by renderAll on Logs, independent of market hours, with a Trade shortcut', () => {
+  assert.match(html, /id="tab-logs">[\s\S]*?<div id="session-evidence"><\/div>/);
+  assert.match(html, /Open exports on Logs/);
   const ra = fn('renderAll');
   assert.match(ra, /try \{ renderSessionEvidence\(\); \}/);
   assert.ok(ra.indexOf('renderSessionEvidence()') < ra.indexOf('renderMarket(snap)'), 'rendered independently of the market renderer');
@@ -52,7 +52,7 @@ for (const [label, nowIso] of [['closed market (22:07 IST)', '2026-11-03T16:37:0
     assert.match(c.els['session-evidence'].innerHTML, /📦 Session evidence \(local\)/);
     assert.match(c.els['session-evidence'].innerHTML, new RegExp(`Export session evidence for ${today}`));
     assert.match(c.els['session-evidence'].innerHTML, /Separate from "Export research evidence \(read-only\)"/);
-    assert.match(c.els['session-evidence-shortcut'].innerHTML, /switchTab\('strategies'\)/);
+    assert.match(c.els['session-evidence-shortcut'].innerHTML, /switchTab\('logs'\)/);
   });
 }
 
