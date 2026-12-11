@@ -4943,7 +4943,11 @@ async function logManualTrade() {
         return;
     }
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(STATE.bnfExpiry || ''))) {
+    const chainExpiry = String((readNativeJson('getBnfChain', {}) || {}).expiry || '').trim();
+    const baselineExpiry = String((getTodayNativeBaseline() || {}).bnfExpiry || '').trim();
+    const knownExpiries = [chainExpiry, baselineExpiry].filter(Boolean);
+    const resolvedExpiry = chainExpiry || baselineExpiry;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(resolvedExpiry) || knownExpiries.some(expiry => expiry !== resolvedExpiry)) {
         alert('Bank Nifty expiry is unavailable. Refresh the chain and verify the contract before logging this trade.');
         return;
     }
@@ -4962,7 +4966,7 @@ async function logManualTrade() {
     const trade = {
         strategy_type: type,
         index_key: indexKey,
-        expiry: indexKey === 'BNF' ? STATE.bnfExpiry : STATE.nfExpiry,
+        expiry: resolvedExpiry,
         entry_date: new Date().toISOString(),
         entry_spot: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.bnfSpot || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.bnfSpot) : ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.nfSpot || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.nfSpot),
         entry_vix: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.vix || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.vix,
@@ -6323,7 +6327,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.129', build: 560, app_js_v: 1425 };
+const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1426 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';

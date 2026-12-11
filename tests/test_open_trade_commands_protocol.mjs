@@ -380,7 +380,8 @@ test('actual manual Paper entry only reports saved after an offline native ackno
     Object.assign(p.base,{alert:x=>alerts.push(x),playSound:x=>sounds.push(x),switchTab:()=>{},
       C:{CREDIT_TYPES:[],BNF_LOT:30},bd:{},API:{minutesSinceOpen:()=>20},bnfNewEntryAllowed:()=>true,
       canPaperTrade:()=>true,parseFloat,readValidatedMorningFiiDii:()=>({}),readVixPreviousCloseAttribution:()=>({})});
-    for(const k of ['getLatestPoll','getBaseline','getBnfChain','getBnfBreadth','getGlobalDirection'])p.bridge[k]=()=>'{}';
+    for(const k of ['getLatestPoll','getBaseline','getBnfBreadth','getGlobalDirection'])p.bridge[k]=()=>'{}';
+    p.bridge.getBnfChain=()=>JSON.stringify({expiry:'2026-12-29'});
     return {p,alerts,sounds};
   };
   n.failNext=['FAIL'];
