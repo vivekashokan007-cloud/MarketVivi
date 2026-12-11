@@ -191,9 +191,10 @@ test('all status text is escaped', () => {
   assert.doesNotMatch(render(setup(exec)), /<script>/);
 });
 
-test('index.html hosts the persistent control above the EV card', () => {
+test('retired experiment controls do not compete with the primary BNF card', () => {
   const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(index, /<div id="ev12-control"><\/div>\s*<div id="ev12-card"><\/div>/);
+  assert.doesNotMatch(index, /id="ev12-control"|id="ev12-card"/);
+  assert.match(index, /id="bnf-paper-card"/);
 });
 
 // ---- Codex b505 R1: the native persistence outcome governs "Saved" ----

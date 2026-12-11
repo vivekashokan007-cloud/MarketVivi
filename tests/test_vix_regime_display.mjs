@@ -145,13 +145,9 @@ test('a stale brain result says so', () => {
   assert.match(view.verdict, /Brain result is stale/);
 });
 
-test('renderMarket uses the brain regime, gated on brain freshness', () => {
+test('Market keeps observed volatility and removes the legacy strategy regime display', () => {
   const render = slice('function renderMarket(', '\nfunction renderOI(');
-  assert.match(render, /const brainFresh = brainFreshnessStatus\(bd\)\.fresh;/);
-  assert.match(render, /describeVixRegime\(\s*brainFresh \? bd\?\.vixRegime : null,/);
-  assert.match(render, /\{ brainStale: !brainFresh && hasBrainPayload\(bd\) \}/);
-  assert.match(render, /formatSigma\(Number\.isFinite\(l\.spotSigma\)/);
-  assert.match(render, /formatSigma\(Number\.isFinite\(l\.vixSigma\)/);
-  assert.doesNotMatch(render, /3 forces aligned for credit sellers/);
-  assert.match(render, /escapeHtml\(ivRegime\)/);
+  assert.match(render, /Observed index volatility/);
+  assert.match(render, /bnfPaperDisplayState/);
+  assert.doesNotMatch(render, /describeVixRegime|Force 3|formatSigma/);
 });

@@ -1,13 +1,10 @@
+// b560: current projection screen replaces the retired teacher dashboard assertions.
+import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {projection,recordedStatus} from './tests/b560_projection_harness.mjs';
 
-const app = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-const index = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-
-assert.match(app, /evaluationPhaseRaw === 'INCOMPLETE_H2_MARKET_DATA'/);
-assert.match(app, /Closing-window option marks are incomplete/);
-assert.match(app, /Labels are not saved, C3 is not started, and no price is fabricated/);
-assert.match(index, /v2\.6\.128 · b559/);
-
-console.log('b493 incomplete H2 status contract: OK');
-
+test('missing closing quotes never create an outcome or a training-readiness claim',()=>{
+ const status=recordedStatus();status.outcomes={status:'READ',resolved:0,unresolved:1};
+ const {html}=projection({status});assert.match(html,/unresolved \/ provisional 1/);assert.match(html,/implementation pending/);
+ assert.ok(!html.includes('Labels saved: YES'));assert.ok(!html.includes('READY FOR RETRAIN'));
+});

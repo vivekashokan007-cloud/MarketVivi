@@ -39,7 +39,7 @@
         try {
             const s = JSON.parse(native.cloudStatus());
             badge.textContent = window.mrCloudCaptureError ? 'Cloud: screen data capture failed — keep your phone export' :
-                s.state==='VERIFIED_CHECKPOINT' ? 'Cloud checkpoint verified · '+s.verified_at : 'Cloud: '+s.state+' · pending data stays on this phone';
+                bnfCloudBadgeText(s);
         } catch (_) { badge.textContent='Cloud status unavailable — backup not confirmed'; }
     }
     window.addEventListener('load',()=>{ flush(); native.cloudRequestSync(); showStatus(); setInterval(showStatus,15000); },{once:true});
@@ -886,7 +886,7 @@ function b507FmtPct(p) {
     return `${n > 0 ? '+' : ''}${n}%`;
 }
 
-function b507RenderOvernightCard(model) {
+function b507RenderOvernightCard(model, contextOnly = false) {
     const prov = `<div class="b507-provenance" style="font-size:10px; color:var(--text-muted); margin-top:3px">` +
         `Session ${b507Esc(model.session)} · computed ${b507Esc(model.computedAt)} (${b507Esc(model.poll)}) · ` +
         `pair ${b507Esc(model.pairRevision)} · morning lock ${b507Esc(model.morningAt)} · evening ref ${b507Esc(model.referenceAt)}</div>`;
@@ -907,7 +907,7 @@ function b507RenderOvernightCard(model) {
         return `<span style="color:${color}">${b507Esc(s.name)}: ${b507Esc(s.from)}→${b507Esc(s.to ?? '?')} (${b507FmtPct(s.pct)})</span>`;
     }).join(' · ');
     return `<div class="b507-overnight b507-${model.kind.toLowerCase()}" data-kind="${model.kind}" style="padding:6px 10px; margin:4px 0; border-radius:8px; background:${tone[0]}; border-left:3px solid ${tone[1]}">` +
-        `<div style="font-weight:600; font-size:12px; margin-bottom:3px">${label}${b507Esc(model.summary)}</div>` +
+        `<div style="font-weight:600; font-size:12px; margin-bottom:3px">${label}${contextOnly ? 'Observed overnight changes' : b507Esc(model.summary)}</div>` +
         `<div style="font-size:11px; color:var(--text-muted)">${sigs}</div>${prov}</div>`;
 }
 
@@ -4929,8 +4929,8 @@ async function logManualTrade() {
     const buyStrike = parseFloat(document.getElementById('mt-buy').value);
     const sellLTP = parseFloat(document.getElementById('mt-sell-ltp').value);
     const buyLTP = parseFloat(document.getElementById('mt-buy-ltp').value);
-    const isPaper = document.getElementById('mt-paper')?.checked || false;
-    const tradeMode = document.getElementById('mt-mode')?.value || STATE.tradeMode || DEFAULT_TRADE_MODE;
+    const isPaper = true; // Manual logging is Paper only; historical Real records retain close handlers.
+    const tradeMode = null; // No new intraday/swing classification.
 
     if (!sellStrike || !buyStrike || !sellLTP || !buyLTP) {
         alert('Please fill all fields');
@@ -4939,7 +4939,12 @@ async function logManualTrade() {
 
     // Paper trade limit
     if (isPaper && !canPaperTrade(indexKey)) {
-        alert(`❌ Paper trade limit reached for ${indexKey} (max 2). Close one first.`);
+        alert(`❌ Paper trade limit reached for ${indexKey} (max ${paperTradeCapacity(indexKey).limit}). Close one first.`);
+        return;
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(STATE.bnfExpiry || ''))) {
+        alert('Bank Nifty expiry is unavailable. Refresh the chain and verify the contract before logging this trade.');
         return;
     }
 
@@ -5003,7 +5008,7 @@ async function logManualTrade() {
         lots: 1,
         paper: isPaper,
         // b91: IC/IB always intraday — 0% overnight survival
-        trade_mode: (type === 'IRON_CONDOR' || type === 'IRON_BUTTERFLY') ? 'intraday' : tradeMode,
+        trade_mode: tradeMode,
 
         // ═══ MANUAL TRADE SNAPSHOT — market environment (no candidate data) ═══
         entry_snapshot: {
@@ -5616,7 +5621,7 @@ function bnfPaperCardView() {
 }
 
 function bnfPaperRupees(v) {
-    const n = Number(v);
+    const n = v === null || v === undefined || v === '' ? NaN : Number(v);
     return Number.isFinite(n) ? '₹' + Math.round(n).toLocaleString('en-IN') : '—';
 }
 
@@ -5633,6 +5638,7 @@ function bnfPaperSetSetting(patch) {
 function bnfPaperAdmitTap(decisionId, legsSignature) {
     const bridge = nativeBridge();
     if (!bridge || typeof bridge.requestBnfPaperAdmission !== 'function') { alert('Paper admission is not available in this build.'); return; }
+    if (STATE.bnfPaperLastTap?.decision_id === decisionId && STATE.bnfPaperLastTap.status === 'PENDING') return;
     let res = null;
     try { res = safeParseNB(bridge.requestBnfPaperAdmission(String(decisionId), String(legsSignature)), null); } catch (e) { res = null; }
     const r = res && res.request ? res.request : { status: 'ERROR', reason: 'NO_RESPONSE' };
@@ -5649,13 +5655,17 @@ function bnfPaperFollowRequest(decisionId, tries = 0) {
     const lr = c && c.last_request && c.last_request.decision_id === decisionId ? c.last_request : null;
     if (lr) STATE.bnfPaperLastTap = Object.assign({}, STATE.bnfPaperLastTap, { status: lr.status, reason: lr.reason || null });
     renderBnfPaperCard();
+    renderFooter();
+    renderMarket();
+    const managed = document.getElementById('bnf-managed-positions');
+    if (managed) managed.innerHTML = bnfPositionCards(c);
     const done = lr && BNF_PAPER_TERMINAL.test(String(lr.status));
     // PENDING can persist (e.g. waiting for funds); stop following after ~90 s, the card still shows the state on every poll.
     if (!done && tries < 60) setTimeout(() => bnfPaperFollowRequest(decisionId, tries + 1), 1500);
 }
 
 function bnfPaperConfirmClose(planId) {
-    if (!planId || !confirm('Close this Paper position now? Both legs close together on fresh quotes; if one leg cannot fill yet it stays pending and retries.')) return;
+    if (!planId || !confirm('Close this Paper position now? The exact position legs close on fresh executable quotes; unavailable quotes leave the request pending.')) return;
     const bridge = nativeBridge();
     if (!bridge || typeof bridge.requestBnfPaperClose !== 'function') { alert('Close is not available in this build.'); return; }
     let res = null;
@@ -5663,6 +5673,7 @@ function bnfPaperConfirmClose(planId) {
     const r = res && res.request ? res.request : { status: 'ERROR' };
     STATE.bnfPaperLastTap = { decision_id: '', status: 'CLOSE_' + r.status, reason: r.reason || null, since: Date.now() };
     renderBnfPaperCard();
+    bnfRefreshPositionStatus();
     bnfPaperFollowClose(String(planId));
 }
 
@@ -5670,18 +5681,27 @@ function bnfPaperFollowClose(planId, tries = 0) {
     const c = bnfPaperCardView();
     const pos = c && (c.positions || []).find(p => p.plan_id === planId);
     renderBnfPaperCard();
-    if ((!pos || /^(OPEN|EXIT_PENDING)$/.test(String(pos.status))) && tries < 40) setTimeout(() => bnfPaperFollowClose(planId, tries + 1), 1500);
+    bnfRefreshPositionStatus(c);
+    if ((!pos || /^(OPEN|EXIT_PENDING)$/.test(String(pos.status)) || (pos.status === 'CLOSED' && pos.close_confirmation === 'PENDING')) && tries < 40) setTimeout(() => bnfPaperFollowClose(planId, tries + 1), 1500);
 }
 
-function bnfPaperSubmitSettlement(expiry) {
-    const v = parseFloat(document.getElementById('bnfp-settle-val')?.value);
-    const ref = (document.getElementById('bnfp-settle-ref')?.value || '').trim() || 'owner entry';
+function bnfRefreshPositionStatus(c = bnfPaperCardView()) {
+    const managed = document.getElementById('bnf-managed-positions');
+    if (managed && !(managed.contains(document.activeElement) && document.activeElement.matches('input, textarea, select'))) managed.innerHTML = bnfPositionCards(c);
+    renderFooter();
+}
+
+function bnfPaperSubmitSettlement(expiry, button) {
+    const form = button?.closest('.bnfp-settlement-form');
+    const v = parseFloat(form?.querySelector('[data-settle-value]')?.value);
+    const ref = (form?.querySelector('[data-settle-reference]')?.value || '').trim() || 'owner entry';
     const bridge = nativeBridge();
     if (!Number.isFinite(v) || v <= 0 || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value.'); return; }
     if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '? It will be booked once.')) return;
     const res = safeParseNB(bridge.setBnfPaperSettlementValue(String(expiry), v, ref), null) || {};
     STATE.bnfPaperLastTap = { decision_id: '', status: (res.queued || res.stored) ? 'SETTLEMENT_VALUE_QUEUED_BOOKED_BY_NEXT_POLL' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
     renderBnfPaperCard();
+    bnfRefreshPositionStatus();
 }
 
 function bnfPaperParseField(id, label, errors, { allowZero = true } = {}) {
@@ -5770,7 +5790,8 @@ function bnfPaperSettingsForm() {
 const BNF_INPUT_LABELS = {
     broker_captures: 'Broker quotes & chain', forecast_artifacts: 'Forecast artifact', discount_rate: 'Discount rate',
     loss_limits: 'Loss limits', available_funds: 'Available funds', existing_paper_exposure: 'Existing Paper exposure',
-    hedged_margin: 'Hedged margin quote'
+    hedged_margin: 'Hedged margin quote', selected_trade_margin: 'Margin for this trade',
+    spread_margin_coverage: 'Spread margin cache'
 };
 
 function bnfPaperCapitalSync(c) {
@@ -5778,7 +5799,7 @@ function bnfPaperCapitalSync(c) {
     let out = '';
     if (k) {
         out += k.status === 'OK'
-            ? `<div style="font-size:11px;margin-top:6px">Paper capital (${e(k.basis || '')}): available ${bnfPaperRupees(k.available_rupees)} · reserved ${bnfPaperRupees(k.reserved_rupees)} · <b>free ${bnfPaperRupees(k.free_rupees)}</b></div>`
+            ? `<div style="font-size:11px;margin-top:6px">Paper capital: available ${bnfPaperRupees(k.available_rupees)} · reserved ${bnfPaperRupees(k.reserved_rupees)} · <b>free ${bnfPaperRupees(k.free_rupees)}</b></div>`
             : `<div style="font-size:11px;margin-top:6px;color:#f59e0b">Paper capital: ${e(k.status)} — admission is refused until a Paper account balance is entered or fresh broker funds are read.</div>`;
     }
     if (sy && sy.pending > 0) {
@@ -5790,11 +5811,11 @@ function bnfPaperCapitalSync(c) {
 function bnfPaperInputsTable(inputs) {
     if (!inputs) return '';
     const e = escapeHtml;
-    const rows = Object.keys(inputs).map(k => {
+    const rows = Object.keys(inputs).filter(k => k !== 'hedged_margin' || !inputs.selected_trade_margin).map(k => {
         const v = inputs[k] || {};
-        const ok = v.status === 'OK';
+        const ok = ['OK', 'NOT_REQUIRED_LONG_OPTION'].includes(v.status);
         return `<tr><td style="padding:1px 8px 1px 0">${e(BNF_INPUT_LABELS[k] || k)}</td>
-            <td style="color:${ok ? '#16a34a' : '#f59e0b'}">${e(String(v.status || '—'))}</td></tr>`;
+            <td style="color:${ok ? '#16a34a' : '#f59e0b'}">${e(String(({NOT_REQUIRED_LONG_OPTION:'Not required (long premium)', NO_TRADE_SELECTED:'No trade selected', NOT_EVALUATED:'Not evaluated', PARTIAL_CACHE:'Partial cache'}[v.status] || v.status || '—')))}${k === 'spread_margin_coverage' ? ' · ' + e(String(v.fresh_count ?? '—')) + ' fresh cached · age ' + e(String(v.oldest_age_s ?? '—')) + 's' : ''}</td></tr>`;
     }).join('');
     return `<details style="margin-top:6px"><summary style="font-size:11px;cursor:pointer">Inputs behind this card</summary>
         <table style="font-size:11px;margin-top:4px">${rows}</table></details>`;
@@ -5816,9 +5837,9 @@ function bnfPaperEnterBody(c) {
         <td>${bnfPaperPx(l.exit_p10_px)} – ${bnfPaperPx(l.exit_p90_px)} <span style="color:var(--text-muted)">med ${bnfPaperPx(l.exit_p50_px)} · ${l.exit_action === 'BUY_BACK' ? 'buy back' : 'sell to close'} · if held to horizon</span></td></tr>`).join('');
     const adm = c.admission || {};
     const expired = Number.isFinite(c.admit_valid_until_ms) && Date.now() > c.admit_valid_until_ms;
-    const canTap = adm.status === 'NOT_REQUESTED' && c.state === 'ENTER' && !expired;
+    const canTap = adm.status === 'NOT_REQUESTED' && bnfPaperDisplayState(c) === 'ENTER' && !expired;
     const lr = STATE.bnfPaperLastTap && STATE.bnfPaperLastTap.decision_id === c.decision_id ? STATE.bnfPaperLastTap : null;
-    const tapMsg = lr ? `<div style="font-size:12px;margin-top:4px;color:#0ea5e9">Your request: ${e(lr.status)}${lr.reason ? ' · ' + e(lr.reason) : ''}</div>` : '';
+    const tapMsg = lr && lr.status === 'PENDING' ? `<div style="font-size:12px;margin-top:4px;color:#0ea5e9">Your request: ${e(lr.status)}${lr.reason ? ' · ' + e(lr.reason) : ''}</div>` : '';
     return `<div style="margin-top:4px;font-weight:600">Enter ${e(String(c.structure || '').replace('_', ' '))} · exp ${e(String(c.exit_by_ist || '').slice(0, 10))} · ${e(String(c.units || ''))} units</div>
         <div style="font-size:12px;margin-top:4px">${e(c.thesis_text || '')}</div>
         <table style="font-size:12px;margin-top:4px;border-collapse:collapse"><tr style="color:var(--text-muted)"><td>Leg</td><td>Executable entry</td><td>Forecast premium if HELD to the horizon (p10–p90)</td></tr>${legs}</table>
@@ -5827,13 +5848,13 @@ function bnfPaperEnterBody(c) {
         <div style="font-size:11px;color:var(--text-muted)">If held to the horizon with no stop or target: expected ${bnfPaperRupees(h.mean)} · p10 ${bnfPaperRupees(h.p10)} · p90 ${bnfPaperRupees(h.p90)} · P(profit) ${Number.isFinite(h.prob_positive) ? Math.round(h.prob_positive * 100) + '%' : '—'} (not what this plan does)</div>
         <div style="font-size:12px">Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Stop ${bnfPaperRupees(p.stop_rupees)} (${bnfPaperCloseLabel(p.stop_close)}) · Target ${bnfPaperRupees(p.target_rupees)} (${bnfPaperCloseLabel(p.target_close)}) · Worst case ${bnfPaperRupees(c.max_loss_rupees)}</div>
         <div style="font-size:12px">Capital needed ${bnfPaperRupees(mg.capital_rupees)} · broker margin ${Number.isFinite(Number(mg.required_margin_rupees)) && Number(mg.required_margin_rupees) > 0 ? bnfPaperRupees(mg.required_margin_rupees) : 'none (long premium)'}</div>
-        <div style="font-size:11px;color:var(--text-muted)">Hard exit by ${e(c.exit_by_ist || '')} · ${e(c.forecast_clock_authorization || '')}</div>
-        <div style="font-size:12px;margin-top:4px">Admission: ${e(adm.status || '—')}${adm.reason ? ' · ' + e(adm.reason) : ''}${expired ? ' · this recommendation has expired; wait for the next update' : ''}</div>
+        <div class="brain-detail"><span id="bnf-validity-countdown" data-valid-until="${Number(c.admit_valid_until_ms) || 0}">Valid until ${bnfIst(c.admit_valid_until_ms)} · remaining ${Math.max(0, Math.ceil((c.admit_valid_until_ms - Date.now()) / 1000))}s</span><br>Forecast calibration: not established</div><div style="font-size:11px;color:var(--text-muted)">Hard exit by ${e(c.exit_by_ist || '')} · Research clock · calibration not established</div><details class="brain-detail"><summary>Decision diagnostics</summary>${e(c.forecast_clock_authorization || '')}</details>
+        <div style="font-size:12px;margin-top:4px">Admission: ${adm.status === 'NOT_REQUESTED' ? 'Manual confirmation required' : e(adm.status || '—')}${adm.reason && adm.status !== 'NOT_REQUESTED' ? ' · ' + e(bnfReasonText(adm.reason)) : ''}${expired ? ' · this recommendation has expired; wait for the next update' : ''}</div>
         ${tapMsg}
         ${canTap ? `<button onclick="bnfPaperAdmitTap(${JSON.stringify(String(c.decision_id)).replace(/"/g, '&quot;')}, ${JSON.stringify(String(c.legs_signature)).replace(/"/g, '&quot;')})" style="margin-top:8px;padding:6px 14px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Paper admit exactly this trade (re-checks fresh quotes, funds, risk, margin)</button>` : ''}`;
 }
 
-function bnfPaperPx(v) { const n = Number(v); return Number.isFinite(n) ? n.toFixed(2) : '—'; }
+function bnfPaperPx(v) { const n = v === null || v === undefined || v === '' ? NaN : Number(v); return Number.isFinite(n) ? n.toFixed(2) : '—'; }
 
 function renderBnfPaperCard() {
     const el = document.getElementById('bnf-paper-card');
@@ -5852,33 +5873,39 @@ function renderBnfPaperCard() {
         const exp = me && st ? `<div style="font-size:11px;color:var(--text-muted)">Expiry hour · close now: ${me.available ? bnfPaperRupees(me.net_rupees) + ' after costs' : e(String(me.reason || 'unavailable'))} · hold to settlement: ${st.available ? bnfPaperRupees(st.hold_net_rupees) + ' (LCB of advantage ' + bnfPaperRupees(st.hold_advantage_lcb_rupees) + ')' : 'not available — ' + e((st.unsupported_reasons || []).join('; '))}</div>` : '';
         return `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>${exp}`;
     }).join('');
-    const waitingServer = c.last_request && c.last_request.status === 'PENDING' && c.last_request.reason === 'AWAITING_SERVER_ADMISSION' ?
+    const waitingServer = c.last_request?.decision_id === c.decision_id && c.last_request.status === 'PENDING' && c.last_request.reason === 'AWAITING_SERVER_ADMISSION' ?
         `<div style="font-size:12px;margin-top:4px;color:#b45309">Entry requested - waiting for the server to accept it. It is not a position yet; nothing is monitored or exited until it is accepted, and it expires if the server does not accept it in time.</div>` : '';
     const lr = waitingServer || (c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
-        `<div style="font-size:12px;margin-top:4px;color:#f59e0b">Last admit request: ${e(c.last_request.status)}${c.last_request.reason ? ' · ' + e(c.last_request.reason) : ''}</div>` : '');
+        `<details class="brain-detail"><summary>Previous entry request · ${e(c.last_request.status)}</summary>${e(c.last_request.decision_id)} · ${bnfIst(c.last_request.updated_ms)}<br>${e(bnfReasonText(c.last_request.reason))}</details>` : '');
     let body;
-    if (c.state === 'SETTLEMENT') {
+    const displayState = bnfPaperDisplayState(c);
+    el.dataset.bnfState = displayState;
+    if (displayState === 'ENTRY_REFUSED' || displayState === 'ENTRY_EXPIRED') {
+        body = bnfRefusalHtml(c);
+    } else if (displayState === 'ENTRY_PENDING') {
+        body = '<h2>ENTRY REQUEST PENDING</h2><p>Waiting for fresh checks and server confirmation. This request is not a confirmed position.</p>';
+    } else if (c.state === 'SETTLEMENT') {
         const pend = (c.position_actions || []).find(a => a.action === 'SETTLEMENT_PENDING') || {};
         body = `<div style="margin-top:4px;font-weight:600">SETTLEMENT · awaiting the exchange's official final value</div>
             <div style="font-size:12px;margin-top:2px">${e(pend.mode === 'HOLD_BY_DECISION' ? 'Held to settlement by a verified decision.' : 'The position was not exited before 15:30 and settles at the official value.')}
             Nothing is booked until the official value is entered; no price is estimated.</div>
-            <div style="font-size:12px;margin-top:6px">Official settlement value (from NSE's publication):
-            <input id="bnfp-settle-val" type="number" step="any" style="width:120px;margin-left:6px">
-            <input id="bnfp-settle-ref" type="text" placeholder="source / reference" style="width:140px;margin-left:6px">
-            <button onclick="bnfPaperSubmitSettlement(${JSON.stringify(String((c.positions || []).find(p => /SETTLEMENT/.test(p.status))?.expiry || '')).replace(/"/g, '&quot;')})" style="margin-left:6px;padding:3px 10px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Record</button></div>`;
+            <div class="bnfp-settlement-form" style="font-size:12px;margin-top:6px">Official settlement value (from NSE's publication):
+            <input data-settle-value type="number" step="any" style="width:120px;margin-left:6px">
+            <input data-settle-reference type="text" placeholder="source / reference" style="width:140px;margin-left:6px">
+            <button onclick="bnfPaperSubmitSettlement(${JSON.stringify(String((c.positions || []).find(p => /SETTLEMENT/.test(p.status))?.expiry || '')).replace(/"/g, '&quot;')}, this)" style="margin-left:6px;padding:3px 10px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Record</button></div>`;
     } else if (c.state === 'HOLD' || c.state === 'EXIT') {
-        body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(c.state_reason) : ''}</div>`;
+        body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(bnfReasonText(c.state_reason)) : ''}</div>`;
     } else if (c.action === 'ENTER') {
         body = bnfPaperEnterBody(c);
     } else {
         const br = c.binding_reason;
-        const why = (c.why || []).map(w => `<li>${e(w)}</li>`).join('');
+        const why = (c.why || []).map(w => `<li>${e(bnfReasonText(w))}</li>`).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${lr}${positions}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
@@ -6296,7 +6323,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.128', build: 559, app_js_v: 1423 };
+const M0_PWA_IDENTITY = { version: '2.6.129', build: 560, app_js_v: 1425 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -7657,7 +7684,7 @@ function renderSessionEvidence() {
 }
 // G0: the user looked on the Market tab after close; this shortcut points to the one export section.
 function renderSessionEvidenceShortcut() {
-    return `<div class="se-shortcut" style="font-size:11px;margin:4px 0">📦 Session evidence (local): <button style="font-size:11px" onclick="switchTab('strategies');setTimeout(()=>document.getElementById('session-evidence')?.scrollIntoView(),50)">open export on Trade tab</button></div>`;
+    return `<div class="se-shortcut" style="font-size:11px;margin:4px 0">📦 Session evidence (local): <button style="font-size:11px" onclick="switchTab('logs');document.getElementById('bnf-evidence-drawer').open=true;setTimeout(()=>document.getElementById('session-evidence')?.scrollIntoView(),50)">open export on Logs</button></div>`;
 }
 // PM1-2: which manual-trade input the review used (older reports carry no provenance; said so literally).
 function renderReviewInputs(latest) {
@@ -7923,16 +7950,12 @@ function renderTicker(snapshot = null) {
     const marginEl = document.getElementById('tk-margin');
     const pnlEl = document.getElementById('tk-pnl');
 
+    const capital = bnfPaperCardView()?.capital;
+    const valid = capital?.status === 'OK' && [capital.available_rupees, capital.reserved_rupees, capital.free_rupees].every(v => v !== null && v !== undefined && Number.isFinite(Number(v)));
+    if (capEl) capEl.textContent = valid ? `Paper ₹${(capital.available_rupees / 1000).toFixed(1)}K` : 'Paper capital unavailable';
+    if (marginEl) marginEl.textContent = valid ? `Reserved: ₹${(capital.reserved_rupees / 1000).toFixed(1)}K · Free: ₹${(capital.free_rupees / 1000).toFixed(1)}K` : 'Free: unavailable';
+
     const openTrades = Array.isArray(snap?.openTrades) ? snap.openTrades : readNativeJson('getOpenTrades', []);
-    let marginUsed = 0;
-    for (const t of openTrades) {
-        if (!t.paper) marginUsed += estimateTradeMargin(t); // b92: real broker margin
-    }
-    const available = C.CAPITAL - marginUsed;
-
-    if (capEl) capEl.textContent = `₹${(C.CAPITAL / 1000).toFixed(1)}K`;
-    if (marginEl) marginEl.textContent = marginUsed > 0 ? `Blocked: ₹${(marginUsed / 1000).toFixed(1)}K · Free: ₹${(available / 1000).toFixed(1)}K` : `Free: ₹${(C.CAPITAL / 1000).toFixed(1)}K`;
-
     if (pnlEl && openTrades.length > 0) {
         const realTrades = openTrades.filter(t => !t.paper);
         const paperTrades = openTrades.filter(t => t.paper);
@@ -8329,28 +8352,7 @@ function renderIntradayChart(index = 'BNF', snapshot = null) {
         }
     }
 
-    // The active policy is the sole direction/regime label, including on charts.
-    let rangeIndicator = '';
-    const chartBrain = snap?.brainResult || bd;
-    if (isIndexAuthorityActive(chartBrain)) {
-        const dec = chartBrain.by_index?.[index];
-        const fresh = brainFreshnessStatus(chartBrain).fresh;
-        const direction = fresh ? dec?.direction?.value || 'UNAVAILABLE' : 'UNAVAILABLE';
-        const regime = fresh ? dec?.regime?.value : null;
-        const label = direction + (regime ? ' · ' + regime : '');
-        const color = direction === 'BEAR' ? 'var(--danger)' : direction === 'BULL' ? 'var(--green)' : 'var(--text-muted)';
-        rangeIndicator = `<text x="${W - PAD_R}" y="${PAD_T + 10}" text-anchor="end" fill="${color}" font-size="7">${iaEsc(label)}</text>`;
-    } else if (spots.length >= 3) {
-        const last3 = spots.slice(-3);
-        const range3 = Math.max(...last3) - Math.min(...last3);
-        const spot = spots[spots.length - 1];
-        const dailySigma = spot * (((latestPollData(snap))?.vix || 20) / 100) / 15.8745  /* √252 */;
-        const rangeSigma = range3 / dailySigma;
-        if (rangeSigma < 0.3) {
-            rangeIndicator = `<rect x="${xScale(spots.length - 3).toFixed(1)}" y="${PAD_T}" width="${(xScale(spots.length - 1) - xScale(spots.length - 3)).toFixed(1)}" height="${plotH}" fill="var(--green)" opacity="0.06" rx="3"/>`;
-            rangeIndicator += `<text x="${xScale(spots.length - 2).toFixed(1)}" y="${PAD_T + 10}" fill="var(--green)" font-size="7" text-anchor="middle" opacity="0.7">RANGE</text>`;
-        }
-    }
+    const rangeIndicator = ''; // Observations only; the projection decision is shown separately.
 
     // Y-axis labels (3 levels)
     const yMid = (spotMin + spotMax) / 2;
@@ -8388,18 +8390,19 @@ function renderIntradayChart(index = 'BNF', snapshot = null) {
     <div style="margin:6px 0;padding:4px 0;border-bottom:1px solid var(--border)">
         <div style="display:flex;justify-content:space-between;align-items:center;padding:0 2px 4px">
             <span style="font-size:11px;font-weight:600;color:var(--text-primary)">${index} ${spots[spots.length - 1].toFixed(0)} <span style="color:${spotChange >= 0 ? 'var(--green)' : 'var(--danger)'}">${spotChange >= 0 ? '+' : ''}${spotChange.toFixed(0)} (${spotChangePct}%)</span></span>
-            <span style="font-size:10px;color:orange">VIX ${vixNow} (${vixChange >= 0 ? '+' : ''}${vixChange})</span>
+            <span style="font-size:10px;color:orange">VIX ${vixNow.toFixed(2)} (${vixChange >= 0 ? '+' : ''}${vixChange})</span>
         </div>
         <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:130px">
             ${rangeIndicator}
             ${yLabelsSvg}
-            ${strikeLines}
+
             <path d="${fillPath}" fill="${spotColor}" opacity="0.08"/>
             <path d="${spotPath}" fill="none" stroke="${spotColor}" stroke-width="1.5" stroke-linejoin="round"/>
             ${vixPath ? `<path d="${vixPath}" fill="none" stroke="orange" stroke-width="0.8" stroke-dasharray="3,2" opacity="0.5"/>` : ''}
             ${spotDot}
             ${xLabels}
         </svg>
+        <div style="font-size:10px;color:var(--text-muted)">BNF price · dashed VIX uses a separate scale</div>
     </div>`;
 }
 
@@ -8488,213 +8491,28 @@ function describeVixRegime(brainVix, vix, opts = {}) {
 function renderMarket(snapshot = null) {
     const el = document.getElementById('market-content');
     if (!el) return;
-
     const snap = renderSnapshot(snapshot);
     const l = latestPollData(snap);
-    if (!Object.keys(l).length) return;
-    const b = snap?.baseline || readNativeJson('getBaseline', {});
-    const bnfChain = snap?.bnfChain || readNativeJson('getBnfChain', {});
-    const bnfCand = firstCandidateFor('BNF');
-    const dteFromExpiry = (expiry) => {
-        if (!expiry || typeof expiry !== 'string') return null;
-        const todayStr = (typeof API?.todayIST === 'function') ? API.todayIST() : new Date().toISOString().slice(0, 10);
-        const today = new Date(`${todayStr}T00:00:00+05:30`);
-        const exp = new Date(`${expiry}T00:00:00+05:30`);
-        if (!Number.isFinite(today.getTime()) || !Number.isFinite(exp.getTime())) return null;
-        return Math.max(0, Math.ceil((exp - today) / 86400000));
-    };
-    const bnfExpiry = validDateOrBlank(bnfChain.expiry || bnfCand.expiry || '');
-    const bnfDte = bnfCand.tDTE ?? dteFromExpiry(bnfExpiry);
-    const bnfAtm = bnfChain.atm || bd.bnfProfile?.atm || 0;
-    const bnfAtmIv = bnfChain.atmIv || l.bnfAtmIv || b.bnfAtmIv || 0;
-    const bnfTheta = bd.bnfProfile?.avgTheta ?? b.bnfAtmTheta ?? 0;
-    const bias = l.bias;
-
-    if (!b) {
-        el.innerHTML = '<div class="empty-state">Enter morning data and scan to see market environment</div>';
-        return;
-    }
-
-    const daily1s = b.dailySigmaBnf || Math.round(((l.bnfSpot || 0) * ((l.vix || 0) / 100)) / Math.sqrt(252));
-    const trade1s = b.tradeSigmaBnf || (bnfDte != null ? Math.round(daily1s * Math.sqrt(Math.max(1, bnfDte))) : 0);
-    const chosenSpot = Number(l.bnfSpot);
-    const chosenBaseSpot = Number(b.bnfSpot);
-    const chosenDailySigma = daily1s;
-    const derivedSpotSigma = (Number.isFinite(chosenSpot) && Number.isFinite(chosenBaseSpot) && Number.isFinite(chosenDailySigma) && chosenDailySigma > 0)
-        ? +(((chosenSpot - chosenBaseSpot) / chosenDailySigma).toFixed(1))
-        : null;
-    const spotSigma = formatSigma(Number.isFinite(l.spotSigma) ? l.spotSigma : derivedSpotSigma);
-    const derivedVixSigma = (Number.isFinite(l.vix) && Number.isFinite(b.vix))
-        ? +(((l.vix - b.vix) / 0.5).toFixed(1))
-        : null;
-    const vixSigma = formatSigma(Number.isFinite(l.vixSigma) ? l.vixSigma : derivedVixSigma);
-
-    // VIX regime: the brain's relative regime (percentile of daily closes) is
-    // the authority; the fixed 15/20/24 band is shown only as a reference.
-    // A stale brain result must not keep presenting yesterday's regime.
-    const brainFresh = brainFreshnessStatus(bd).fresh;
-    const vixRegimeView = describeVixRegime(
-        brainFresh ? bd?.vixRegime : null,
-        Number(l.vix),
-        { brainStale: !brainFresh && hasBrainPayload(bd) }
-    );
-    const ivRegime = vixRegimeView.label;
-    const verdictClass = vixRegimeView.verdictClass;
-    const verdict = escapeHtml(vixRegimeView.verdict) + (vixRegimeView.bandText
-        ? `<div class="env-sub" style="margin-top:2px">${escapeHtml(vixRegimeView.bandText)}</div>` : '');
-
-    // VIX vs previous session — only from brain previous_close_verified factual fields.
-    let vixVsYday = '';
-    const vixPrevAttr = readVixPreviousCloseAttribution(l.vix);
-    if (vixPrevAttr.previous_close != null && Number.isFinite(Number(l.vix))) {
-        const diff = Number(l.vix) - vixPrevAttr.previous_close;
-        const arrow = diff > 0.3 ? '↑' : diff < -0.3 ? '↓' : '→';
-        const pct = ((diff / vixPrevAttr.previous_close) * 100).toFixed(1);
-        vixVsYday = `Prev close (${vixPrevAttr.previous_close_date}): ${vixPrevAttr.previous_close.toFixed(1)} · Change: ${diff > 0 ? '+' : ''}${diff.toFixed(1)} (${pct}%) ${arrow}`;
-    }
-
-    const fmtIv = (iv) => iv ? (iv > 1 ? iv.toFixed(1) + '%' : (iv * 100).toFixed(1) + '%') : '--';
-
-    const scanTime = STATE.lastScanTime
-        ? new Date(STATE.lastScanTime).toLocaleTimeString('en-IN', {hour:'2-digit', minute:'2-digit'})
-        : API.istNow();
-
-    el.innerHTML = `
-        <!-- TIMESTAMP -->
-        <div class="section-timestamp">Scanned: ${scanTime}${STATE.pollCount > 0 ? ` · Poll #${STATE.pollCount}` : ''}</div>
-
-        <!-- INTRADAY CHART — spot + VIX from poll history (b68) -->
+    const chain = snap?.bnfChain || readNativeJson('getBnfChain', {});
+    const e = escapeHtml;
+    const c = bnfPaperCardView();
+    const stamp = l.t || l.pollTime || c?.as_of_ist || 'No poll yet';
+    const iv = Number(chain.atmIv ?? l.bnfAtmIv);
+    const ivText = Number.isFinite(iv) && iv > 0 ? (iv > 1 ? iv : iv * 100).toFixed(1) + '%' : 'Missing';
+    const overnight = b507OvernightCardModel(bd, b507ReadNativeInputState(typeof NativeBridge !== 'undefined' ? NativeBridge : null));
+    el.innerHTML = `<div class="section-timestamp">Scanned: ${e(String(stamp))} · Poll #${STATE.pollCount || 0}</div>
         ${renderIntradayChart('BNF', snap)}
-
-        <!-- VERDICT -->
-        <div class="env-verdict ${verdictClass}">${verdict}</div>
-
-        <!-- INSTITUTIONAL REGIME — collapsible -->
-        ${bd.institutionalRegime ? `
-        <details>
-            <summary style="cursor:pointer;font-size:13px;font-weight:600;color:${bd.institutionalRegime.regimeColor};padding:6px 0;">📊 ${bd.institutionalRegime.regime} · Confidence: ${bd.institutionalRegime.creditConfidence}${bd.institutionalRegime.absorptionRatio !== null ? ` · Absorption: ${bd.institutionalRegime.absorptionRatio}×` : ''} ▸</summary>
-            <div style="border-left: 3px solid ${bd.institutionalRegime.regimeColor}; padding: 8px 12px; margin: 4px 0; background: var(--bg-input); border-radius: var(--radius-sm);">
-                <div style="font-size:12px; color:var(--text-secondary); margin-top:4px;">${bd.institutionalRegime.regimeDetail}</div>
-                <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">
-                    FII: ₹${bd.institutionalRegime.fiiCash}Cr · DII: ₹${bd.institutionalRegime.diiCash > 0 ? '+' : ''}${bd.institutionalRegime.diiCash}Cr
-                    ${bd.institutionalRegime.absorptionRatio !== null ? ` · Absorption: ${bd.institutionalRegime.absorptionRatio}×` : ''}
-                    · Idx Fut: ₹${bd.institutionalRegime.fiiIdxFut}Cr · Stk Fut: ₹${bd.institutionalRegime.fiiStkFut > 0 ? '+' : ''}${bd.institutionalRegime.fiiStkFut}Cr
-                </div>
-            </div>
-        </details>
-        ` : ''}
-
-        <!-- GAP CLASSIFICATION -->
-        ${bd.gapInfo && bd.gapInfo.type !== 'UNKNOWN' ? `
-        <div class="env-row" style="padding: 6px 0;">
-            <span class="env-row-label">BNF Gap</span>
-            <span class="env-row-value" style="color: ${bd.gapInfo.gap > 0 ? 'var(--green)' : bd.gapInfo.gap < 0 ? 'var(--danger)' : 'var(--text-muted)'}">
-                ${bd.gapInfo.gap > 0 ? '+' : ''}${bd.gapInfo.gap} pts (${bd.gapInfo.pct}%, ${bd.gapInfo.sigma}σ) — ${bd.gapInfo.type.replace('_', ' ')}
-            </span>
-        </div>
-        ` : ''}
-
-        <!-- OVERNIGHT DELTA — b507: computed for the acknowledged input revision, else named pending/unavailable -->
-        ${b507RenderOvernightCard(b507OvernightCardModel(bd, b507ReadNativeInputState(typeof NativeBridge !== 'undefined' ? NativeBridge : null)))}
-
-        <!-- TOP GRID: Key numbers at a glance -->
         <div class="env-grid-3">
-            <div class="env-item">
-                <div class="env-label">VIX</div>
-                <div class="env-value">${l.vix?.toFixed(1) || '--'}</div>
-                <div class="env-sub">${escapeHtml(ivRegime)}</div>
-            </div>
-            <div class="env-item">
-                <div class="env-label">BNF</div>
-                <div class="env-value">${l.bnfSpot?.toFixed(0) || '--'}</div>
-                <div class="env-sub">ATM: ${bnfAtm || '--'} · IV: ${fmtIv(bnfAtmIv)}</div>
-            </div>
+            <div class="env-item"><div class="env-label">VIX</div><div class="env-value">${Number(l.vix) > 0 ? bnfPaperPx(l.vix) : '—'}</div><div class="env-sub">Observed index volatility</div></div>
+            <div class="env-item"><div class="env-label">BNF</div><div class="env-value">${Number(l.bnfSpot) > 0 ? bnfNumber(l.bnfSpot, 0) : '—'}</div><div class="env-sub">ATM ${e(String(chain.atm || '—'))} · IV ${e(ivText)}<br>Expiry ${e(chain.expiry || 'Missing')}</div></div>
         </div>
-
-        <!-- FORCE 3: IV / VOLATILITY — collapsible -->
-        <details>
-            <summary class="env-section-title" style="cursor:pointer;user-select:none;">Force 3 — IV & Volatility ▸</summary>
-        <div class="env-row">
-            <span class="env-row-label">VIX vs Yesterday</span>
-            <span class="env-row-value">${vixVsYday || 'No history yet'}</span>
-        </div>
-        <table class="oi-table">
-            <thead><tr><th></th><th class="oi-th">BNF</th></tr></thead>
-            <tbody>
-	                <tr>
-	                    <td class="oi-td-label">ATM IV</td>
-	                    <td class="oi-td-val">${fmtIv(bnfAtmIv)}</td>
-	                </tr>
-	                <tr>
-	                    <td class="oi-td-label">Θ ₹/day</td>
-	                    <td class="oi-td-val" style="color:var(--green)">₹${Math.abs(bnfTheta || 0)}</td>
-	                </tr>
-	                <tr>
-	                    <td class="oi-td-label">DTE</td>
-	                    <td class="oi-td-val">${bnfDte ?? '--'}T</td>
-	                </tr>
-	                <tr>
-	                    <td class="oi-td-label">Expiry</td>
-	                    <td class="oi-td-val">${bnfExpiry || '--'}</td>
-	                </tr>
-            </tbody>
-        </table>
-        </details>
-
-        <!-- FORCE 1: DIRECTION / INTRINSIC — badge visible, signals collapsible -->
-        <details class="bias-details">
-            <summary class="bias-summary">
-                <span class="bias-badge bias-${bias?.bias?.toLowerCase() || 'neutral'}">${bias?.label || 'N/A'}</span>
-                <span class="bias-net">${bias?.net > 0 ? '+' : ''}${bias?.net || 0} net</span>
-                ${spotSigma != null ? `<span class="sigma-badge">Spot: ${spotSigma}σ</span>` : ''}
-                ${vixSigma != null ? `<span class="sigma-badge">VIX: ${vixSigma}σ</span>` : ''}
-            </summary>
-            <div class="env-signals">${(bias?.signals || []).map(s =>
-                `<span class="signal-chip signal-${s.dir.toLowerCase()}">${s.name}: ${s.value}</span>`
-            ).join('')}</div>
-        </details>
-
-        <!-- BRAIN INSIGHTS — native Kotlin/Chaquopy analysis -->
-        ${renderBrainInsights()}
-
-        <!-- RANGE BUDGET — collapsible -->
-        <details>
-            <summary class="env-section-title" style="cursor:pointer;user-select:none;">Range Budget — σ Framework ▸</summary>
-        <table class="oi-table">
-            <thead><tr><th></th><th class="oi-th">BNF</th></tr></thead>
-            <tbody>
-	                <tr>
-	                    <td class="oi-td-label">Daily 1σ</td>
-	                    <td class="oi-td-val">±${daily1s}</td>
-	                </tr>
-	                <tr>
-	                    <td class="oi-td-label">Daily 2σ</td>
-	                    <td class="oi-td-val">±${daily1s * 2}</td>
-	                </tr>
-	                <tr>
-	                    <td class="oi-td-label">Trade 1σ</td>
-	                    <td class="oi-td-val" style="color:var(--accent)">±${trade1s} (${bnfDte ?? '--'}T)</td>
-	                </tr>
-            </tbody>
-        </table>
-        </details>
-
-        <!-- Overnight comparison panel retired with afternoon positioning -->
-
-        ${STATE.pollCount > 0 ? `
-        <!-- INTRADAY: Morning → Now — collapsible -->
-        <details>
-            <summary class="env-section-title" style="cursor:pointer; user-select:none;">📈 Intraday (morning → now) ▸</summary>
-            <div class="env-signals">
-                ${b.vix && l.vix ? `<span class="signal-chip signal-${Math.abs(l.vix - b.vix) > 0.5 ? (l.vix > b.vix ? 'bear' : 'bull') : 'neutral'}">VIX: ${b.vix.toFixed(1)}→${l.vix.toFixed(1)} (${(l.vix - b.vix) > 0 ? '+' : ''}${(l.vix - b.vix).toFixed(1)})</span>` : ''}
-                ${b.bnfSpot && l.bnfSpot ? `<span class="signal-chip signal-${Math.abs(l.bnfSpot - b.bnfSpot) > 100 ? (l.bnfSpot > b.bnfSpot ? 'bull' : 'bear') : 'neutral'}">BNF: ${b.bnfSpot.toFixed(0)}→${l.bnfSpot.toFixed(0)} (${(l.bnfSpot - b.bnfSpot) > 0 ? '+' : ''}${(l.bnfSpot - b.bnfSpot).toFixed(0)})</span>` : ''}
-                ${b.pcr && l.pcr ? `<span class="signal-chip signal-neutral">PCR: ${b.pcr.toFixed(2)}→${l.pcr.toFixed(2)}</span>` : ''}
-                ${spotSigma != null ? `<span class="sigma-badge">Spot: ${spotSigma}σ</span>` : ''}
-                ${vixSigma != null ? `<span class="sigma-badge">VIX: ${vixSigma}σ</span>` : ''}
-            </div>
-        </details>
-        ` : ''}
-    `;
+        <section class="section brain-card"><h2>🧭 BNF projection</h2><b>${e(bnfPaperDisplayState(c))}</b>
+            <p>${e(bnfDecisionSummary(c))}</p><button class="btn-paper" onclick="switchTab('strategies')">View decision & forecast → Trade</button>
+            <div class="brain-detail">Projection checked ${bnfIst(c?.as_of_ms)} · Paper only</div></section>
+        <details class="section"><summary>🌍 Morning & previous-day reference</summary>
+            <div class="brain-detail">Saved session inputs are context. They do not change the current projection ranking.</div>
+            ${b507RenderOvernightCard(overnight, true)}</details>
+        <details class="section"><summary>📋 Today's review</summary><div class="brain-detail">See ML for actual Paper outcomes and forecast evaluation status.</div></details>`;
 }
 
 function renderOI(snapshot = null) {
@@ -8711,7 +8529,7 @@ function renderOI(snapshot = null) {
     }
 
     const toFiniteNum = (v) => {
-        const n = Number(v);
+        const n = v === null || v === undefined || v === '' ? NaN : Number(v);
         return Number.isFinite(n) ? n : null;
     };
 
@@ -8725,7 +8543,9 @@ function renderOI(snapshot = null) {
     };
 
     // BNF
-    const bnfPCR = bnfChain.nearAtmPCR || l.nearAtmPCR || bnfChain.pcr;
+    const nearPCR = toFiniteNum(bnfChain.nearAtmPCR ?? l.nearAtmPCR);
+    const fullPCR = toFiniteNum(bnfChain.pcr ?? l.pcr);
+    const bnfPCR = nearPCR ?? fullPCR;
     const bnfMP = bnfChain.maxPain || l.maxPainBnf || b.maxPainBnf;
     const bnfSpotNum = toFiniteNum(l.bnfSpot);
     const bnfMPNum = toFiniteNum(bnfMP);
@@ -8734,15 +8554,13 @@ function renderOI(snapshot = null) {
     const bnfCWOI = bnfChain.callWallOI || l.bnfCallWallOI || b.bnfCallWallOI;
     const bnfPW = bnfChain.putWallStrike || l.bnfPutWall || b.bnfPutWall;
     const bnfPWOI = bnfChain.putWallOI || l.bnfPutWallOI || b.bnfPutWallOI;
-    const bnfCallOI = bnfChain.nearTotalCallOI || bnfChain.totalCallOI || l.bnfTotalCallOI || b.bnfTotalCallOI || 0;
-    const bnfPutOI = bnfChain.nearTotalPutOI || bnfChain.totalPutOI || l.bnfTotalPutOI || b.bnfTotalPutOI || 0;
-    const bnfTotal = bnfCallOI + bnfPutOI;
-    const bnfCPct = bnfTotal > 0 ? Math.round(bnfCallOI / bnfTotal * 100) : 50;
+    const bnfCallOI = toFiniteNum(bnfChain.nearTotalCallOI ?? bnfChain.totalCallOI ?? l.bnfTotalCallOI ?? b.bnfTotalCallOI);
+    const bnfPutOI = toFiniteNum(bnfChain.nearTotalPutOI ?? bnfChain.totalPutOI ?? l.bnfTotalPutOI ?? b.bnfTotalPutOI);
+    const bnfTotal = bnfCallOI !== null && bnfPutOI !== null && bnfCallOI >= 0 && bnfPutOI >= 0 ? bnfCallOI + bnfPutOI : 0;
+    const bnfCPct = bnfTotal > 0 ? Math.round(bnfCallOI / bnfTotal * 100) : null;
     const bnfFP = l.futuresPremBnf ?? l.fp;
 
 
-    const pc = (v) => !v ? 'var(--text-muted)' : v > 1.2 ? 'var(--green)' : v < 0.9 ? 'var(--danger)' : 'var(--text-primary)';
-    const pl = (v) => !v ? '--' : v > 1.2 ? 'Bull' : v < 0.9 ? 'Bear' : 'Neut';
     const md = (d) => {
         if (!Number.isFinite(d)) return '--';
         return d > 100 ? `↑${d}` : d < -100 ? `↓${Math.abs(d)}` : `→${Math.abs(d)}`;
@@ -8750,7 +8568,7 @@ function renderOI(snapshot = null) {
     const fpC = (v) => !v ? 'var(--text-muted)' : v > 0.05 ? 'var(--green)' : v < -0.05 ? 'var(--danger)' : 'var(--text-muted)';
 
     el.innerHTML = `
-        <div class="section-timestamp">Updated: ${API.istNow()}${STATE.pollCount > 0 ? ` · Poll #${STATE.pollCount}` : ''}</div>
+        <div class="section-timestamp">Snapshot: ${escapeHtml(String(l.date || l.session_date || ''))} ${escapeHtml(String(l.t || l.pollTime || 'time not recorded'))} · expiry ${escapeHtml(String(bnfChain.expiry || 'not recorded'))}${STATE.pollCount > 0 ? ` · Poll #${STATE.pollCount}` : ''}</div>
 
         <!-- COMPARISON TABLE -->
         <table class="oi-table">
@@ -8759,8 +8577,8 @@ function renderOI(snapshot = null) {
             </thead>
             <tbody>
                 <tr class="oi-pcr-row">
-                    <td class="oi-td-label">PCR</td>
-                    <td class="oi-td-val" style="color:${pc(bnfPCR)}"><span class="oi-big">${bnfPCR?.toFixed(2) || '--'}</span><br><span class="oi-sub">${pl(bnfPCR)} · F:${l.pcr?.toFixed(2) || '--'}</span></td>
+                    <td class="oi-td-label">PCR${nearPCR !== null ? ' (near ATM)' : ''}</td>
+                    <td class="oi-td-val" style="color:var(--text-primary)"><span class="oi-big">${bnfPCR?.toFixed(2) || '--'}</span><br><span class="oi-sub">Full chain ${fullPCR?.toFixed(2) || '—'}</span></td>
                 </tr>
                 <tr>
                     <td class="oi-td-label">Max Pain</td>
@@ -8776,8 +8594,8 @@ function renderOI(snapshot = null) {
                 </tr>
                 <tr>
                     <td class="oi-td-label">OI Split</td>
-                    <td class="oi-td-val">CE ${bnfCPct}% / PE ${100-bnfCPct}%
-                        <div class="oi-bar-mini"><div class="oi-bar-fill call" style="width:${bnfCPct}%"></div><div class="oi-bar-fill put" style="width:${100-bnfCPct}%"></div></div>
+                    <td class="oi-td-val">${bnfCPct === null ? 'OI split unavailable' : 'CE ' + bnfCPct + '% / PE ' + (100-bnfCPct) + '%'}
+                        <div class="oi-bar-mini"><div class="oi-bar-fill call" style="width:${bnfCPct ?? 0}%"></div><div class="oi-bar-fill put" style="width:${bnfCPct === null ? 0 : 100-bnfCPct}%"></div></div>
                     </td>
                 </tr>
                 <tr>
@@ -8795,10 +8613,10 @@ function renderOI(snapshot = null) {
         <div class="env-section-title">📊 Market Breadth</div>
         ${(() => {
             const breadth = snap?.bnfBreadth || readNativeJson('getBnfBreadth', {});
-            if (typeof breadth.weightedPct !== 'number') return '';
+            if (breadth.status === 'UNAVAILABLE' || typeof breadth.weightedPct !== 'number') return '<div class="brain-detail">Breadth data unavailable in this snapshot.</div>';
             return `
         <div class="env-row">
-            <span class="env-row-label">BNF (5 stocks, 79%)</span>
+            <span class="env-row-label">${escapeHtml(bnfBreadthLabel(breadth))}</span>
             <span class="env-row-value" style="color:${breadth.weightedPct > 0 ? 'var(--green)' : breadth.weightedPct < 0 ? 'var(--danger)' : 'var(--text-muted)'}">
                 ${breadth.weightedPct > 0 ? '+' : ''}${breadth.weightedPct}% · ${breadth.advancing || 0}↑ ${breadth.declining || 0}↓
             </span>
@@ -8809,65 +8627,9 @@ function renderOI(snapshot = null) {
         `;
         })()}
 
-        <!-- INSTITUTIONAL PCR READ — Dynamic context-aware (Phase 8.1) -->
-        ${bd.pcrContext ? (() => {
-            const ctx = bd.pcrContext;
-            const biasColor = ctx.bias === 'BULL' ? 'var(--green)' : ctx.bias === 'BEAR' ? 'var(--danger)' : ctx.bias === 'MILD_BULL' ? 'var(--green)' : 'var(--text-muted)';
-            const phaseLabel = ctx.phase === 'B' ? '🔄 Live vs 2PM' : '📊 Morning Read';
-            const confDot = ctx.confidence === 'HIGH' ? '🟢' : ctx.confidence === 'MEDIUM' ? '🟡' : '⚪';
-            return `
-            <details>
-                <summary class="env-section-title" style="cursor:pointer;user-select:none">🏛️ Institutional PCR Read ${confDot} ${phaseLabel} ▸</summary>
-                <div class="traj-alert ${ctx.severity === 'high' ? 'warn' : ''}" style="border-left:3px solid ${biasColor}">
-                    ${ctx.reading}
-                </div>
-                <div class="env-row">
-                    <span class="env-row-label">Confidence</span>
-                    <span class="env-row-value">${confDot} ${ctx.confidence}</span>
-                </div>
-                ${ctx.sessionTrend ? `<div class="traj-alert">${ctx.sessionTrend.text}</div>` : ''}
-            </details>
-            `;
-        })() : STATE.contrarianPCR?.length ? `
-        <details>
-            <summary class="env-section-title" style="cursor:pointer;user-select:none">⚡ Contrarian Alert ▸</summary>
-            ${STATE.contrarianPCR.map(f => `<div class="traj-alert ${f.severity === 'high' ? 'warn' : ''}">${f.text}</div>`).join('')}
-        </details>
-        ` : ''}
-
-        ${bd.fiiTrend ? `
-        <details>
-            <summary class="env-section-title" style="cursor:pointer;user-select:none">📊 FII Short% Trend — <span style="color:${bd.fiiTrend.trend === 'COVERING' ? 'var(--green)' : bd.fiiTrend.trend === 'BUILDING' ? 'var(--danger)' : 'var(--warn)'}">
-                ${bd.fiiTrend.label}</span> ▸</summary>
-            <div class="env-row">
-                <span class="env-row-label">3-Session</span>
-                <span class="env-row-value" style="color:${bd.fiiTrend.trend === 'COVERING' ? 'var(--green)' : bd.fiiTrend.trend === 'BUILDING' ? 'var(--danger)' : 'var(--warn)'}">
-                    ${bd.fiiTrend.label}${bd.fiiTrend.accel ? ' ACCELERATING' : ''}${bd.fiiTrend.aggressive ? ' ⚠️ AGGRESSIVE' : ''}
-                </span>
-            </div>
-        </details>
-        ` : ''}
-
-        ${bd.sessionTrajectory ? `
-        <details class="traj-details">
-            <summary>📅 Session Trajectory (${bd.sessionTrajectory.dates?.length || 0} sessions) ▸</summary>
-            <div class="traj-grid">
-            ${bd.sessionTrajectory.trajectory.map(row =>
-                `<div class="traj-row"><span class="traj-label">${row.label}</span>${row.arrows.map(a =>
-                    `<span class="traj-arrow ${a === '↑' ? 'up' : a === '↓' ? 'down' : ''}">${a}</span>`
-                ).join('')}</div>`
-            ).join('')}
-            </div>
-            ${bd.sessionTrajectory.reversal ? `<div class="traj-alert">${bd.sessionTrajectory.reversal}</div>` : ''}
-            ${bd.sessionTrajectory.alignment ? `<div class="traj-alert">${bd.sessionTrajectory.alignment}</div>` : ''}
-        </details>
-        ` : ''}
-
-        <!-- Yesterday's Signal validation UI retired with afternoon positioning -->
-
-            `;
+        <details class="section"><summary>Role in the current forecast</summary><p>OI, PCR, walls and constituent breadth are market context; they do not change current projection ranking.</p></details>
+    `;
 }
-
 function renderWatchlist(snapshot = null) {
     const el = document.getElementById('watchlist');
     if (!el) return;
@@ -9793,7 +9555,7 @@ function renderPosition(snapshot = null) {
     const el = document.getElementById('position');
     if (!el) return;
 
-    let html = '';
+    let html = '<h2>Managed BNF Paper</h2><div id="bnf-managed-positions">' + bnfPositionCards(bnfPaperCardView()) + '</div><h2>Manual & historical positions</h2>';
     const snap = renderSnapshot(snapshot);
     const serviceStatus = snap?.serviceStatus || readNativeJson('getServiceStatus', {});
     const openTrades = Array.isArray(snap?.openTrades) ? snap.openTrades : readNativeJson('getOpenTrades', []);
@@ -9909,7 +9671,7 @@ function renderPosition(snapshot = null) {
                     <option value="BULL_PUT">Bull Put</option>
                     <option value="BEAR_PUT">Bear Put</option>
                     <option value="BULL_CALL">Bull Call</option>
-                    <option value="IRON_CONDOR">Iron Condor</option>
+
                 </select>
             </div>
             <div class="input-group">
@@ -9919,18 +9681,7 @@ function renderPosition(snapshot = null) {
 
                 </select>
             </div>
-            <div class="input-group">
-                <label>Mode</label>
-                <select id="mt-mode" class="input-field">
-                    <option value="swing"${STATE.tradeMode === 'swing' ? ' selected' : ''}>Swing</option>
-                    <option value="intraday"${STATE.tradeMode === 'intraday' ? ' selected' : ''}>Intraday</option>
-                </select>
-            </div>
-            <div class="input-group">
-                <label style="display:flex;align-items:center;gap:6px">
-                    <input type="checkbox" id="mt-paper" checked> 📋 Paper Trade
-                </label>
-            </div>
+            <div class="input-group"><label>Account</label><div class="input-field">Paper only · Real disabled</div></div>
             <div class="input-group">
                 <label style="display:flex;align-items:center;gap:6px">
                     <input type="checkbox" id="mt-event"> 🎲 Event-driven (luck)
@@ -10171,856 +9922,44 @@ function mlClassANoBaselineProof(service = {}, report = {}) {
     return { state, reasons, sessionDate: target, runId: serviceRun, runTied, scopeNote, verifiedCount };
 }
 
+function bnfCountSummary(obj) {
+    if (!obj || typeof obj !== 'object') return 'None recorded';
+    const entries = Object.entries(obj);
+    return entries.length ? entries.map(([k,v]) => `${k.replace(/_/g, ' ')}: ${v}`).join(' · ') : 'None recorded';
+}
+
 function renderML(snapshot = null) {
-    if (typeof NativeBridge !== 'undefined' && typeof NativeBridge.getMLDisplaySnapshot === 'function') {
-        STATE.approvedBranchProposals = readMLDisplaySnapshot('proposals', 50, STATE.approvedBranchProposals || []);
-    }
     const el = document.getElementById('ml-content');
     if (!el) return;
-
-    const snap = renderSnapshot(snapshot);
-    const service = snap?.serviceStatus || readNativeJson('getServiceStatus', {});
-    maybeAutoRefreshMlStatus(service);
-    const status = getMLModelStatusCached();
-    const brain = snap?.brainResult || readNativeJson('getBrainResult', {});
-    const infra = snap?.executionInfraStatus || readNativeJson('getExecutionInfraStatus', {});
-    const pollHistory = Array.isArray(snap?.pollHistory) ? snap.pollHistory : readNativeJson('getPollHistory', []);
-    const decisions = getMLDecisionsCached();
-    const proxyUrl = snap?.orderProxyUrl || readNativeValue('getOrderProxyUrl', '');
-    const evaluationTargetDate = String(service.evaluationTargetDate || '');
-    const evaluationTargetIsToday = service.evaluationTargetIsToday !== false;
-    const evaluationTargetLabel = evaluationTargetDate ? formatSessionDateLabel(evaluationTargetDate) : '';
-    const evaluationDone = service.evaluationDoneForTarget === true || service.evaluationDoneToday === true;
-    // C3 corrective: labels-saved is a durable ledger fact only. Never infer it
-    // from done date, phase, or aggregate counts. Absent/stale ledger is UNKNOWN.
-    const labelsSaved = service.labelsSaved === true;
-    const labelsSavedKnown = service.labelsSavedKnown === true || typeof service.labelsSaved === 'boolean';
-    const labelsSavedText = labelsSaved ? 'YES' : (labelsSavedKnown ? 'NO' : 'UNKNOWN/PENDING');
-    const evaluationPhaseRaw = String(service.evaluationPhase || '').toUpperCase();
-    const researchOnlyEvaluation = evaluationPhaseRaw === 'RESEARCH_ONLY';
-    const incompleteIdentity = evaluationPhaseRaw === 'INCOMPLETE_IDENTITY' || evaluationPhaseRaw === 'FAILED_IDENTITY_COVERAGE';
-    const incompleteH2MarketData = evaluationPhaseRaw === 'INCOMPLETE_H2_MARKET_DATA';
-    const identityCoverage = mlIdentityCoverageState(service);
-    const c3Phase = String(service.c3FinalizationPhase || '');
-    const c3SessionDate = String(service.c3FinalizationSessionDate || service.c3FinalizationDate || '');
-    const c3ReasonCode = String(service.c3FinalizationReasonCode || '');
-    const c3Reason = String(service.c3FinalizationReason || service.c3FinalizationMessage || '');
-    // Batch B: failure is determined ONLY by explicit phase FAILED — not by a nonempty reason/error string.
-    const c3Failed = c3Phase === 'FAILED';
-    const c3Ineligible = c3Phase === 'INELIGIBLE' || c3Phase === 'SKIPPED_NO_FRAMES';
-    const c3Pending = c3Phase === 'PENDING' || c3Phase === 'RUNNING' || c3Phase === 'QUEUED' || c3Phase === 'PREPARING' || c3Phase === 'BUILDING' || c3Phase === 'UPLOADING' || c3Phase === '';
-    // Stale C3 from another session must not be reused for the selected evaluation target.
-    const c3SessionMatchesTarget = !evaluationTargetDate || !c3SessionDate || c3SessionDate === evaluationTargetDate;
-    const c3StaleForTarget = Boolean(c3Phase) && !c3SessionMatchesTarget;
-    const c3Verified = c3Phase === 'DONE' && c3SessionMatchesTarget;
-    const evidenceReady = service.evidenceReady === true && !c3Failed && !c3StaleForTarget;
-    const modelTrained = service.modelTrained === true;
-    const modelValidated = service.modelValidated === true;
-    const paperModelActive = service.paperModelActive === true;
-
-    const evaluationRunning = service.evaluationRunning === true;
-    const evaluationAttempt = mlEvaluationAttemptState(service);
-    const evaluationRetryable = evaluationAttempt.retryable;
-    const evaluationAlarmFiredForTarget = evaluationTargetDate && String(service.evaluationAlarmFiredDate || '') === evaluationTargetDate;
-    const evaluationAutoStartForTarget = evaluationTargetDate && String(service.evaluationAutoStartDate || '') === evaluationTargetDate;
-    const evaluationAutoStartStatus = String(service.evaluationAutoStartStatus || '');
-    const evaluationAutoStartError = String(service.evaluationAutoStartError || '');
-    const evaluationAutoStartFailed = evaluationAutoStartForTarget && evaluationAutoStartStatus.toUpperCase() === 'FAILED';
-    const evaluationAutoStartPending = evaluationAlarmFiredForTarget && !evaluationAutoStartForTarget && !evaluationDone && !evaluationRunning;
-    const evaluationReady = service.evaluationReady !== false;
-    const teacherResearchStatus = String(service.teacherResearchStatus || '').toUpperCase();
-    const teacherResearchError = String(service.teacherResearchError || '');
-    const liveSessionPendingEvaluation = evaluationTargetIsToday && !evaluationDone && !evaluationRunning && !mlEvaluationAttemptRecorded(service);
-    const postCloseArtifactsPending = liveSessionPendingEvaluation || (evaluationRunning && evaluationTargetIsToday);
-    const evaluationOutcomes = evaluationRunning
-        ? (Array.isArray(STATE.mlEvaluationOutcomes) ? STATE.mlEvaluationOutcomes : [])
-        : getMLEvaluationOutcomesCached();
-    const evaluationLaneSummary = evaluationRunning
-        ? (STATE.mlEvaluationLaneSummary && typeof STATE.mlEvaluationLaneSummary === 'object' ? STATE.mlEvaluationLaneSummary : {})
-        : getMLEvaluationLaneSummaryCached();
-    const teacherResearchReport = evaluationRunning
-        ? (STATE.mlTeacherResearchReport && typeof STATE.mlTeacherResearchReport === 'object' ? STATE.mlTeacherResearchReport : {})
-        : getMLTeacherResearchReportCached();
-    const brainSnapshots = evaluationRunning
-        ? (Array.isArray(STATE.mlBrainSnapshots) ? STATE.mlBrainSnapshots : [])
-        : getMLBrainSnapshotsCached();
-    const evaluationBlockedReason = service.evaluationBlockedReason || '';
-    const evaluationPhase = String(service.evaluationPhase || '');
-    const coverageIntegrity = String(service.coverageIntegrity || '');
-    const coverageIntegrityIssue = String(service.coverageIntegrityIssue || '');
-    const evaluationPromotionEligible = service.evaluationPromotionEligible === true;
-    const evaluationForceAllowed = service.evaluationForceAllowed === true;
-    const sessionIsLiveMarket = service?.marketReason === 'OPEN';
-    const incompleteSession = !sessionIsLiveMarket && (evaluationPhase === 'INCOMPLETE_SESSION' || coverageIntegrity === 'INTEGRITY_BROKEN');
-    const evaluationProgressCurrent = Number(service.evaluationProgressCurrent || 0);
-    const evaluationProgressTotal = Number(service.evaluationProgressTotal || 0);
-    const evaluationPhaseLabel = evaluationPhase ? evaluationPhase.replace(/_/g, ' ') : '';
-    const evaluationProgressText = evaluationProgressTotal > 0
-        ? `${evaluationProgressCurrent}/${evaluationProgressTotal} snapshots`
-        : '--';
-    const evaluationScopeLabel = evaluationTargetDate
-        ? (evaluationTargetIsToday ? 'today' : `${evaluationTargetLabel || evaluationTargetDate}`)
-        : 'latest session';
-    const evaluationMessage = service.lastEvaluationMessage || (evaluationDone ? `Evaluation done for ${evaluationScopeLabel}.` : '');
-    const evaluationFailureDetails = evaluationRetryable && !evaluationRunning
-        ? `<br><span style="color:var(--warn)">Last attempt: ${escapeHtml(evaluationPhaseLabel || 'STOPPED')} · ${escapeHtml(evaluationProgressText)}<br>${escapeHtml(service.evaluationLastError || evaluationMessage || 'Open Logs for failure details.')}</span>`
-        : '';
-    const evaluationOutcomeCount = (!postCloseArtifactsPending && Number.isFinite(service.lastEvaluationOutcomeCount)) ? service.lastEvaluationOutcomeCount : null;
-    const evaluationProducedCount = (!postCloseArtifactsPending && Number.isFinite(service.lastEvaluationProducedCount)) ? service.lastEvaluationProducedCount : null;
-    const evaluationButtonText = incompleteSession && evaluationForceAllowed
-        ? '⚠ Force Eval'
-        : (evaluationDone && !evaluationRetryable)
-        ? (researchOnlyEvaluation ? '🔬 Research Done' : `✅ ${evaluationTargetIsToday ? 'Today' : 'Session'} Done`)
-        : (evaluationRunning
-            ? `⏳ ${evaluationPhaseLabel || 'Evaluating'}`
-            : (evaluationRetryable
-                ? '↻ Retry Eval'
-            : (!evaluationReady
-                ? (evaluationBlockedReason === 'WAIT_FOR_POST_CLOSE_HANDOFF'
-                    ? '⏳ Auto After Close'
-                    : evaluationBlockedReason === 'SESSION_PARTIAL'
-                        ? '⏳ Await Full Close Data'
-                        : evaluationBlockedReason === 'INCOMPLETE_SESSION'
-                            ? '⛔ Incomplete Session'
-                        : '⛔ Not Ready')
-                : `📋 Evaluate ${evaluationTargetIsToday ? 'Today' : (evaluationTargetLabel || 'Session')}`)));
-    const evaluationButtonDisabled = evaluationRunning || (incompleteSession ? !evaluationForceAllowed : ((evaluationDone && !evaluationRetryable) || !evaluationReady));
-    const evaluationButtonAction = incompleteSession && evaluationForceAllowed ? 'triggerDayEvaluationForce()' : 'triggerDayEvaluation()';
-    const mlStatusRefreshText = STATE.mlStatusRefreshAt > 0
-        ? new Date(STATE.mlStatusRefreshAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })
-        : '';
-    const evaluatorJob = STATE.evaluatorJob || null;
-    const evaluatorStatus = evaluatorStatusLabel(evaluatorJob?.status);
-    const evaluatorProposalCount = Array.isArray(STATE.evaluatorProposals) ? STATE.evaluatorProposals.length : 0;
-    const approvedBranchCount = Array.isArray(STATE.approvedBranchProposals) ? STATE.approvedBranchProposals.length : 0;
-    const evaluatorWindow = evaluatorJob?.request_payload ? `${evaluatorJob.request_payload.date_from} → ${evaluatorJob.request_payload.date_to}` : '--';
-    const evaluatorLastCheck = formatCompactTs(evaluatorJob?.updated_at || evaluatorJob?.started_at);
-
-    const verdict = brain?.verdict || {};
-    const liveWindow = isLiveRecommendationWindow(service);
-    const action = liveWindow ? (verdict.action || brain.action || 'WAIT') : 'WAIT';
-    const strategy = liveWindow ? (verdict.strategy || brain.strategy || '--') : '--';
-    const confidence = liveWindow ? (Number.isFinite(verdict.confidence) ? verdict.confidence : (Number.isFinite(brain.confidence) ? brain.confidence : 0)) : 0;
-    const decisionSource = liveWindow
-        ? (brain.decisionSource || brain.decision_source || verdict.decisionSource || verdict.decision_source || 'DEFAULT_BRAIN_MATH')
-        : 'MARKET_CLOSED';
-    const decisionReason = brain.decisionReason || brain.decision_reason || verdict.decisionReason || verdict.decision_reason || '';
-    const brainNotification = brain?.brain_notification || {};
-    const brainNotificationMeta = brain?.brain_notification_meta || {};
-    const notificationMode = String(snap?.notificationTransportMode || brainNotificationMeta.mode || 'live');
-    const stage2aMode = String(snap?.stage2aGuardMode || 'paper');
-    const stage2a = safeParseNB(brain?.stage2a, brain?.stage2a || {});
-    const notificationDispatched = brainNotificationMeta.dispatched === true;
-    const notificationNotify = brainNotification.notify_user === true;
-    const notificationDecisionType = String(brainNotification.decision_type || 'WAIT');
-    const notificationReason = String(brainNotification.reason_code || 'NO_CONTRACT');
-    const notificationCandidate = String(brainNotification.candidate_id || '--');
-    const notificationLane = String(brainNotification.lane || '--');
-    const watchlistCount = Array.isArray(brain.watchlist) ? brain.watchlist.length : 0;
-    const candidateCount = Array.isArray(brain.generated_candidates) ? brain.generated_candidates.length : 0;
-    const pollsToday = Array.isArray(pollHistory) ? pollHistory.length : 0;
-    const accuracyPct = 'retired';
-    const recent = decisions.slice(0, 5);
-    const labeledRows = decisions.filter(d => {
-        const won = resolveDecisionWon(d);
-        return won === 0 || won === 1;
-    });
-    const fallbackLabeledCount = labeledRows.length;
-    const fallbackWinCount = labeledRows.filter(d => resolveDecisionWon(d) === 1).length;
-    const summaryLanes = safeParseNB(evaluationLaneSummary?.lanes, evaluationLaneSummary?.lanes || {});
-    const summaryTeacherLanes = safeParseNB(evaluationLaneSummary?.teacher_lanes, evaluationLaneSummary?.teacher_lanes || {});
-    const summaryTeacher = safeParseNB(evaluationLaneSummary?.teacher_summary, evaluationLaneSummary?.teacher_summary || {});
-    const summaryComparison = safeParseNB(evaluationLaneSummary?.comparison_summary, evaluationLaneSummary?.comparison_summary || {});
-    const summaryComparisonLanes = safeParseNB(evaluationLaneSummary?.comparison_lanes, evaluationLaneSummary?.comparison_lanes || {});
-    const summaryRecommendationMix = safeParseNB(evaluationLaneSummary?.recommendation_mix_lanes, evaluationLaneSummary?.recommendation_mix_lanes || {});
-    const summaryRowsToday = Number(evaluationLaneSummary?.rowsToday || 0);
-    const summaryAttributedRows = Number(evaluationLaneSummary?.attributedRows || 0);
-    const hasNativeLaneSummary = summaryLanes && typeof summaryLanes === 'object' && Object.keys(summaryLanes).length > 0;
-    const hasNativeTeacherSummary = summaryTeacherLanes && typeof summaryTeacherLanes === 'object' && Object.keys(summaryTeacherLanes).length > 0;
-    const outcomeLaneStats = hasNativeLaneSummary ? {
-        NF_intraday: { index: 'NF', mode: 'intraday', rows: Number(summaryLanes.NF_intraday?.rows || 0), labeled: Number(summaryLanes.NF_intraday?.labeled || 0), wins: Number(summaryLanes.NF_intraday?.wins || 0) },
-        NF_swing: { index: 'NF', mode: 'swing', rows: Number(summaryLanes.NF_swing?.rows || 0), labeled: Number(summaryLanes.NF_swing?.labeled || 0), wins: Number(summaryLanes.NF_swing?.wins || 0) },
-        BNF_intraday: { index: 'BNF', mode: 'intraday', rows: Number(summaryLanes.BNF_intraday?.rows || 0), labeled: Number(summaryLanes.BNF_intraday?.labeled || 0), wins: Number(summaryLanes.BNF_intraday?.wins || 0) },
-        BNF_swing: { index: 'BNF', mode: 'swing', rows: Number(summaryLanes.BNF_swing?.rows || 0), labeled: Number(summaryLanes.BNF_swing?.labeled || 0), wins: Number(summaryLanes.BNF_swing?.wins || 0) }
-    } : buildMlLaneStatsFromOutcomes(evaluationOutcomes, brainSnapshots);
-    for (const lane of Object.values(outcomeLaneStats)) {
-        lane.winRate = lane.labeled > 0 ? ((lane.wins / lane.labeled) * 100) : null;
-    }
-    const fallbackLaneStats = buildMlLaneStats(decisions);
-    const teacherLaneStats = hasNativeTeacherSummary ? {
-        NF_intraday: { rows: Number(summaryTeacherLanes.NF_intraday?.rows || 0), successes: Number(summaryTeacherLanes.NF_intraday?.successes || 0), successRatePct: Number(summaryTeacherLanes.NF_intraday?.successRatePct || 0), expectancyR: Number(summaryTeacherLanes.NF_intraday?.expectancyR || 0), avgCapturedPct: Number(summaryTeacherLanes.NF_intraday?.avgCapturedPct || 0), breakEvenWinRatePct: Number(summaryTeacherLanes.NF_intraday?.breakEvenWinRatePct || 0), worthTrading: summaryTeacherLanes.NF_intraday?.worthTrading === true, sampleUncertain: summaryTeacherLanes.NF_intraday?.sampleUncertain === true || summaryTeacherLanes.NF_intraday?.sample_uncertain === true, distinctSessionCount: Number(summaryTeacherLanes.NF_intraday?.distinctSessionCount ?? summaryTeacherLanes.NF_intraday?.distinct_session_count ?? 0) },
-        NF_swing: { rows: Number(summaryTeacherLanes.NF_swing?.rows || 0), successes: Number(summaryTeacherLanes.NF_swing?.successes || 0), successRatePct: Number(summaryTeacherLanes.NF_swing?.successRatePct || 0), expectancyR: Number(summaryTeacherLanes.NF_swing?.expectancyR || 0), avgCapturedPct: Number(summaryTeacherLanes.NF_swing?.avgCapturedPct || 0), breakEvenWinRatePct: Number(summaryTeacherLanes.NF_swing?.breakEvenWinRatePct || 0), worthTrading: summaryTeacherLanes.NF_swing?.worthTrading === true, sampleUncertain: summaryTeacherLanes.NF_swing?.sampleUncertain === true || summaryTeacherLanes.NF_swing?.sample_uncertain === true, distinctSessionCount: Number(summaryTeacherLanes.NF_swing?.distinctSessionCount ?? summaryTeacherLanes.NF_swing?.distinct_session_count ?? 0) },
-        BNF_intraday: { rows: Number(summaryTeacherLanes.BNF_intraday?.rows || 0), successes: Number(summaryTeacherLanes.BNF_intraday?.successes || 0), successRatePct: Number(summaryTeacherLanes.BNF_intraday?.successRatePct || 0), expectancyR: Number(summaryTeacherLanes.BNF_intraday?.expectancyR || 0), avgCapturedPct: Number(summaryTeacherLanes.BNF_intraday?.avgCapturedPct || 0), breakEvenWinRatePct: Number(summaryTeacherLanes.BNF_intraday?.breakEvenWinRatePct || 0), worthTrading: summaryTeacherLanes.BNF_intraday?.worthTrading === true, sampleUncertain: summaryTeacherLanes.BNF_intraday?.sampleUncertain === true || summaryTeacherLanes.BNF_intraday?.sample_uncertain === true, distinctSessionCount: Number(summaryTeacherLanes.BNF_intraday?.distinctSessionCount ?? summaryTeacherLanes.BNF_intraday?.distinct_session_count ?? 0) },
-        BNF_swing: { rows: Number(summaryTeacherLanes.BNF_swing?.rows || 0), successes: Number(summaryTeacherLanes.BNF_swing?.successes || 0), successRatePct: Number(summaryTeacherLanes.BNF_swing?.successRatePct || 0), expectancyR: Number(summaryTeacherLanes.BNF_swing?.expectancyR || 0), avgCapturedPct: Number(summaryTeacherLanes.BNF_swing?.avgCapturedPct || 0), breakEvenWinRatePct: Number(summaryTeacherLanes.BNF_swing?.breakEvenWinRatePct || 0), worthTrading: summaryTeacherLanes.BNF_swing?.worthTrading === true, sampleUncertain: summaryTeacherLanes.BNF_swing?.sampleUncertain === true || summaryTeacherLanes.BNF_swing?.sample_uncertain === true, distinctSessionCount: Number(summaryTeacherLanes.BNF_swing?.distinctSessionCount ?? summaryTeacherLanes.BNF_swing?.distinct_session_count ?? 0) }
-    } : {
-        NF_intraday: { rows: 0, successes: 0 }, NF_swing: { rows: 0, successes: 0 },
-        BNF_intraday: { rows: 0, successes: 0 }, BNF_swing: { rows: 0, successes: 0 }
-    };
-    const outcomeLaneTotal = Object.values(outcomeLaneStats).reduce((sum, lane) => sum + (lane.labeled || 0), 0);
-    const teacherLaneTotal = Object.values(teacherLaneStats).reduce((sum, lane) => sum + (lane.rows || 0), 0);
-    const persistedOutcomeRows = Number.isFinite(evaluationOutcomeCount) ? evaluationOutcomeCount : 0;
-    // ML eval count correction (2 Nov 2026): training progress comes ONLY from the native
-    // chosen-primary contract (training_label_progress). Persisted/un-attributed outcome
-    // counts and secondary/alternative rows are research quantities and never labels.
-    const trainingProgress = mlTrainingLabelProgressView(evaluationLaneSummary?.training_label_progress, {
-        evaluationPhaseRaw, persistedOutcomeRows, summaryRowsToday, summaryAttributedRows,
-        displayedSessionDate: evaluationTargetDate,
-        displayedLabelsSaved: labelsSaved,
-        persistedOutcomeRunDate: String(service.evaluationDoneDate || '')
-    });
-    const labeledCount = trainingProgress.labeledCount;
-    const winCount = trainingProgress.winCount;
-    const labeledWinRate = trainingProgress.winRateText;
-    const teacherSuccessCount = hasNativeTeacherSummary
-        ? Number(summaryTeacher?.successes || 0)
-        : Object.values(teacherLaneStats).reduce((sum, lane) => sum + (lane.successes || 0), 0);
-    const teacherSuccessRatePct = hasNativeTeacherSummary
-        ? Number(summaryTeacher?.successRatePct || 0)
-        : (teacherLaneTotal > 0 ? (teacherSuccessCount / teacherLaneTotal) * 100 : 0);
-    // Batch D corrective: chosen reporting comes only from native teacher_summary,
-    // whose row/session/rate metrics share one primary teacher_v1 gradeable population.
-    const teacherDistinctSessions = hasNativeTeacherSummary ? Number(
-        summaryTeacher?.distinctSessionCount ?? summaryTeacher?.distinct_session_count ?? 0
-    ) : null;
-    const teacherNetProfitableRate = hasNativeTeacherSummary ? (
-        summaryTeacher?.netProfitableRatePct ?? summaryTeacher?.net_profitable_rate ?? null
-    ) : null;
-    const teacherSampleUncertain = hasNativeTeacherSummary
-        ? (summaryTeacher?.sampleUncertain === true || summaryTeacher?.sample_uncertain === true)
-        : true;
-    const teacherProfitabilityVerdict = teacherSampleUncertain
-        ? null
-        : (summaryTeacher?.profitabilityVerdict ?? summaryTeacher?.profitability_verdict ?? null);
-    const teacherExpectancyR = hasNativeTeacherSummary
-        ? Number(summaryTeacher?.expectancyR || 0)
-        : (teacherLaneTotal > 0 ? Object.values(teacherLaneStats).reduce((sum, lane) => sum + ((lane.expectancyR || 0) * (lane.rows || 0)), 0) / teacherLaneTotal : 0);
-    const teacherBreakEvenPct = hasNativeTeacherSummary
-        ? Number(summaryTeacher?.breakEvenWinRatePct || 0)
-        : 0;
-    const teacherAvgCapturedPct = hasNativeTeacherSummary
-        ? Number(summaryTeacher?.avgCapturedPct || 0)
-        : (teacherLaneTotal > 0 ? Object.values(teacherLaneStats).reduce((sum, lane) => sum + ((lane.avgCapturedPct || 0) * (lane.rows || 0)), 0) / teacherLaneTotal : 0);
-    const teacherTradeableBucketCount = Number(summaryTeacher?.tradeableBucketCount || 0);
-    const teacherBucketCount = Number(summaryTeacher?.bucketCount || 0);
-    const teacherWorthTrading = summaryTeacher?.worthTrading === true;
-    const recommendationMixTotal = Object.values(summaryRecommendationMix || {}).reduce((sum, lane) => sum + (Number(lane?.rows || 0)), 0);
-    const comparisonLegacyWinRatePct = Number(summaryComparison?.legacyWinRatePct || 0);
-    const comparisonTeacherSuccessRatePct = Number(summaryComparison?.teacherSuccessRatePct || 0);
-    const comparisonTeacherExpectancyR = Number(summaryComparison?.teacherExpectancyR || 0);
-    const comparisonTeacherBreakEvenPct = Number(summaryComparison?.teacherBreakEvenWinRatePct || 0);
-    const comparisonTeacherRows = Number(summaryComparison?.teacherPrimaryRows || 0);
-    const comparisonLegacyRows = Number(summaryComparison?.legacyPrimaryLabeled || 0);
-    const comparisonWinRateDeltaPts = Number(summaryComparison?.winRateDeltaPts || 0);
-    const evaluationEmptySession = Boolean(
-        evaluationDone &&
-        !postCloseArtifactsPending &&
-        Number(evaluationProducedCount || 0) === 0 &&
-        Number(evaluationOutcomeCount || 0) === 0
-    );
-    const evaluationIncompleteMessage = incompleteSession
-        ? `Session integrity is broken${coverageIntegrityIssue ? ` (${coverageIntegrityIssue})` : ''}. Normal teacher evaluation is blocked for this session.`
-        : '';
-    const researchOk = teacherResearchReport?.ok === true;
-    const researchArtifactMissing = evaluationDone && !postCloseArtifactsPending && Number(evaluationProducedCount || 0) > 0 && !researchOk;
-    const researchPendingMessage = postCloseArtifactsPending
-        ? 'Session research report is pending for today. It is produced only after the post-close day evaluation completes.'
-        : (incompleteSession
-            ? 'No teacher research report was generated because this session failed integrity checks before normal post-close evaluation.'
-        : (researchArtifactMissing
-            ? 'Teacher research artifact is unavailable for this completed evaluation. Outcome summaries are present, but the session research report could not be loaded.'
-        : (evaluationEmptySession
-            ? 'No teacher research report was generated because this session ended with no evaluable candidate legs and zero teacher outcome rows.'
-            : 'Session research report is not available yet. It is produced after a completed day evaluation and compares the chosen candidate against the full generated candidate menu.')));
-    const teacherReportPendingNotFailed = postCloseArtifactsPending && teacherResearchStatus === 'FAILED' && teacherResearchError === 'LOCAL_REPORT_NOT_AVAILABLE';
-    const researchPvb = safeParseNB(teacherResearchReport?.primary_vs_best, teacherResearchReport?.primary_vs_best || {});
-    const researchMarket = safeParseNB(teacherResearchReport?.market, teacherResearchReport?.market || {});
-    const researchBrain = safeParseNB(teacherResearchReport?.brain_behavior, teacherResearchReport?.brain_behavior || {});
-    const researchTeacher = safeParseNB(teacherResearchReport?.teacher_outcomes, teacherResearchReport?.teacher_outcomes || {});
-    const researchIntegrity = safeParseNB(teacherResearchReport?.integrity_summary, teacherResearchReport?.integrity_summary || {});
-    const researchStage2A = safeParseNB(teacherResearchReport?.stage2a_shadow, teacherResearchReport?.stage2a_shadow || {});
-    const researchPrimary = safeParseNB(researchTeacher?.primary, researchTeacher?.primary || {});
-    const researchByStrategy = safeParseNB(researchTeacher?.by_strategy, researchTeacher?.by_strategy || {});
-    const researchVix = safeParseNB(researchMarket?.vix, researchMarket?.vix || {});
-    const researchBnf = safeParseNB(researchMarket?.bnf, researchMarket?.bnf || {});
-    const researchNf = safeParseNB(researchMarket?.nf, researchMarket?.nf || {});
-    const researchGeneratedCounts = safeParseNB(researchBrain?.generated_type_counts, researchBrain?.generated_type_counts || {});
-    const researchPrimaryCounts = safeParseNB(researchBrain?.primary_type_counts, researchBrain?.primary_type_counts || {});
-    const researchBestCounts = safeParseNB(researchPvb?.best_type_counts, researchPvb?.best_type_counts || {});
-    const researchFmt = (value, digits = 1, suffix = '') => Number.isFinite(Number(value)) ? `${Number(value).toFixed(digits)}${suffix}` : '--';
-    const researchCountPairs = (obj) => Object.entries(obj || {})
-        .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
-        .slice(0, 4)
-        .map(([key, count]) => `${key} ${count}`)
-        .join(' · ') || '--';
-    const researchStrategyLine = Object.entries(researchByStrategy || {})
-        .filter(([, row]) => Number(row?.rows || 0) > 0)
-        .sort((a, b) => Number(b[1]?.rows || 0) - Number(a[1]?.rows || 0))
-        .slice(0, 3)
-        .map(([key, row]) => `${key} ${Number(row?.rows || 0)} @ ${researchFmt(row?.avg_r, 2, 'R')}`)
-        .join(' · ') || '--';
-    const researchIntegrityCounts = safeParseNB(researchIntegrity?.counts, researchIntegrity?.counts || {});
-    const researchGradeableTeacherRows = Number(researchIntegrity?.gradeable_teacher_rows || 0);
-    const researchGradeablePrimaryRows = Number(researchIntegrity?.gradeable_primary_rows || 0);
-    const researchFailIntegrityRows = Number(researchIntegrityCounts?.FAIL || 0);
-    const researchNoGradeableTeacherOutcomes = researchOk && Number(teacherResearchReport?.outcome_count || 0) > 0 && researchGradeableTeacherRows === 0;
-    const researchStage2AModeCounts = safeParseNB(researchStage2A?.mode_counts, researchStage2A?.mode_counts || {});
-    const researchStage2AChosenCoverage = safeParseNB(researchStage2A?.chosen_coverage_counts, researchStage2A?.chosen_coverage_counts || {});
-    const researchStage2AModeLine = Object.entries(researchStage2AModeCounts || {})
-        .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
-        .map(([key, count]) => `${key} ${count}`)
-        .join(' · ') || '--';
-    const researchStage2ACoverageLine = Object.entries(researchStage2AChosenCoverage || {})
-        .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
-        .map(([key, count]) => `${key} ${count}`)
-        .join(' · ') || '--';
-    const stage2aAuditReady = researchOk && Number(researchStage2A.snapshot_count || 0) > 0;
-    const stage2aAuditChangeRateText = researchStage2A.shadow_change_rate_pct != null
-        ? researchFmt(researchStage2A.shadow_change_rate_pct, 1, '%')
-        : '--';
-    const stage2aAuditAvgBucketText = researchStage2A.chosen_avg_teacher_bucket_n != null
-        ? researchFmt(researchStage2A.chosen_avg_teacher_bucket_n, 1)
-        : '--';
-    const stage2aAuditAvgTeacherRText = researchStage2A.chosen_avg_teacher_r != null
-        ? researchFmt(researchStage2A.chosen_avg_teacher_r, 3, 'R')
-        : '--';
-    const stage2aAuditStatus = String(researchStage2A.audit_status || (stage2aAuditReady ? 'COLLECT_MORE_SHADOW' : 'NO_EVIDENCE')).toUpperCase();
-    const stage2aAuditColor = stage2aAuditStatus === 'READY_FOR_MANUAL_REVIEW'
-        ? 'var(--green)'
-        : (stage2aAuditStatus === 'NO_EVIDENCE' ? 'var(--warn)' : 'var(--accent)');
-    const stage2aAuditBlocked = Array.isArray(researchStage2A?.blocked_reasons) ? researchStage2A.blocked_reasons : [];
-    const stage2aAuditPendingMessage = postCloseArtifactsPending
-        ? 'Stage 2A shadow audit is pending until the post-close teacher research artifact is generated.'
-        : (incompleteSession
-            ? 'Stage 2A shadow audit is not applicable because this session failed integrity checks before normal post-close evaluation.'
-        : (researchArtifactMissing
-            ? 'Stage 2A shadow audit is unavailable because the teacher research artifact could not be loaded for this completed evaluation.'
-        : (researchOk
-            ? 'No Stage 2A snapshot evidence was found in the current research artifact.'
-            : 'Stage 2A shadow audit becomes available from the daily teacher research artifact after evaluation completes.')));
-    const classAGate = safeParseNB(teacherResearchReport?.class_a_gate, teacherResearchReport?.class_a_gate || {});
-    const classAGateHasData = Boolean(classAGate?.status) && !postCloseArtifactsPending;
-    const classAGateStatus = String(
-        postCloseArtifactsPending ? 'PENDING' : (classAGateHasData ? classAGate.status : (incompleteSession ? 'N/A' : (researchArtifactMissing ? 'UNAVAILABLE' : (evaluationEmptySession ? 'N/A' : 'FAIL'))))
-    ).toUpperCase();
-    // G3/R1: zero chosen primaries is "no baseline", a COMPARISON status (not profitability or training
-    // success). The readback/integrity assurance is shown only when it is bound to verified evidence:
-    // (a) the research report's session equals the selected evaluation session, (b) the CURRENT run's
-    // outcome_persistence stage is verified (a positive counter alone is not readback proof), and (c) when
-    // both the report and the service carry a run identity, they agree. Missing proof -> UNVERIFIED wording;
-    // a real failure (integrity FAIL rows, failed persistence stage, conflicting run identity) keeps FAIL.
-    // Scopes differ on purpose: report outcome_count covers primary+menu teacher rows; the persisted counter
-    // also includes rejected-research outcomes. They are reconciled for display, never required to be equal.
-    const classAGateBlockedRaw = Array.isArray(classAGate?.blocked_reasons) ? classAGate.blocked_reasons : [];
-    const classAProof = mlClassANoBaselineProof(service, teacherResearchReport);
-    const classANoPrimaryShape = classAGateHasData && classAGateStatus === 'FAIL'
-        && classAGateBlockedRaw.length === 1 && classAGateBlockedRaw[0] === 'no_primary_teacher_rows_were_available'
-        && Number(classAGate?.primary_snapshot_count || 0) === 0 && Number(classAGate?.primary_outcome_count || 0) === 0
-        && Number(classAGate?.outcome_count || 0) > 0
-        && evaluationDone && !evaluationRunning && !incompleteSession && !incompleteIdentity && !incompleteH2MarketData
-        && researchOk && !researchNoGradeableTeacherOutcomes && researchFailIntegrityRows === 0;
-    const classANoBaseline = classANoPrimaryShape && classAProof.state === 'VERIFIED';
-    const classANoBaselineUnverified = classANoPrimaryShape && classAProof.state === 'UNVERIFIED';
-    const classAGateDisplay = classANoBaseline ? 'NO_BASELINE · comparison unavailable' : (classANoBaselineUnverified ? 'NO_BASELINE · readback UNVERIFIED' : classAGateStatus);
-    const classAGateColor = classANoBaseline ? 'var(--accent)' : classANoBaselineUnverified ? 'var(--warn)' :
-        classAGateStatus === 'PASS'
-            ? 'var(--green)'
-            : ((classAGateStatus === 'PENDING' || classAGateStatus === 'N/A' || classAGateStatus === 'UNAVAILABLE') ? 'var(--accent)' : 'var(--warn)');
-    const classAGateBlocked = Array.isArray(classAGate?.blocked_reasons) ? classAGate.blocked_reasons : [];
-    const classAGateReady = classAGateHasData && classAGateStatus === 'PASS' && classAGateBlocked.length === 0;
-    const candidateDiagnostics = buildCandidatePipelineDiagnostics(brain, brainSnapshots);
-    const evaluatedSessionView = evaluationDone && !evaluationRunning;
-    const historicalMlView = Boolean(evaluationTargetDate) && !evaluationTargetIsToday;
-    const diagnosticStageText = candidateDiagnostics.stageEntries.length > 0
-        ? candidateDiagnostics.stageEntries.map(([stage, count]) => `${stage} ${count}`).join(' · ')
-        : '--';
-    const diagnosticReasonText = candidateDiagnostics.reasonEntries.length > 0
-        ? candidateDiagnostics.reasonEntries.map(([reason, count]) => `${reason} ${count}`).join(' · ')
-        : '--';
-    const diagnosticIndexText = candidateDiagnostics.indexSummaries.length > 0
-        ? candidateDiagnostics.indexSummaries.map(row => `${row.index} accepted ${row.accepted}/${row.total}`).join(' · ')
-        : '--';
-    const stage2aTableReady = stage2a.table_ready === true;
-    const stage2aShadowTop = String(stage2a.shadow_top_candidate_id || '--');
-    const stage2aDetTop = String(stage2a.deterministic_top_candidate_id || '--');
-    const stage2aCoverageText = stage2aTableReady
-        ? `covered ${Number(stage2a.covered_count || 0)} · positive ${Number(stage2a.positive_count || 0)} · thin ${Number(stage2a.thin_count || 0)} · unseen ${Number(stage2a.unseen_count || 0)}`
-        : (stage2a.table_error ? `table unavailable: ${escapeHtml(String(stage2a.table_error))}` : 'table not loaded yet');
-
-    let html = '';
-    html += `
-        <section class="section">
-            <h2>🧠 ML Stack</h2>
-            <div class="brain-card" style="border-left-color:${status.ok ? 'var(--green)' : 'var(--warn)'}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">●</span>
-                    <span class="brain-label">${status.ok ? (modelTrained ? 'Model READY' : 'Existing model READY') : 'Model NOT READY'}</span>
-                    <span class="brain-strength" style="color:${status.ok ? 'var(--green)' : 'var(--warn)'}">${status.version || 'unknown'}</span>
-                </div>
-                <div class="brain-detail">
-                    Train rows: <b>${status.nTrain || 0}</b> · Thresholds: <b>${((status.thrTake || 0) * 100).toFixed(0)} / ${((status.thrWatch || 0) * 100).toFixed(0)}</b><br>
-                    Base win rate: <b>${((status.baseWr || 0) * 100).toFixed(1)}%</b> · Sample probability: <b>${((status.sampleP || 0) * 100).toFixed(1)}%</b>
-                    ${status.ok && !modelTrained ? `<br><span style="color:var(--accent)">READY refers to the existing model already on the device. Model trained this run: NO. It does not mean new labels were saved, C3 is ready, or a new model was trained.</span>` : ''}
-                    ${status.error ? `<br><span style="color:var(--danger)">Error: ${status.error}</span>` : ''}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">📡</span>
-                    <span class="brain-label">Live Brain Output</span>
-                </div>
-                <div class="brain-detail">
-                    Action: <b>${action}</b> · Strategy: <b>${strategy}</b> · Confidence: <b>${confidence.toFixed(0)}%</b><br>
-                    Watchlist: <b>${watchlistCount}</b> · Candidates: <b>${candidateCount}</b> · Polls today: <b>${pollsToday}</b><br>
-                    Decision source: <b>${decisionSource}</b>${decisionReason ? ` · ${decisionReason}` : ''}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:${notificationNotify ? (notificationDispatched ? 'var(--green)' : 'var(--warn)') : 'var(--accent)'}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🔔</span>
-                    <span class="brain-label">Brain Notification Contract</span>
-                </div>
-                <div class="brain-detail">
-                    Decision: <b>${escapeHtml(notificationDecisionType)}</b> · Notify user: <b>${notificationNotify ? 'YES' : 'NO'}</b> · Transport: <b>${escapeHtml(notificationMode.toUpperCase())}</b>${notificationNotify ? ` · Dispatched: <b>${notificationDispatched ? 'YES' : 'NO'}</b>` : ''}<br>
-                    Candidate: <b>${escapeHtml(notificationCandidate)}</b> · Lane: <b>${escapeHtml(notificationLane)}</b><br>
-                    Reason: <b>${escapeHtml(notificationReason)}</b>${brainNotification.reason_text ? ` · ${escapeHtml(String(brainNotification.reason_text))}` : ''}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--warn)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">📈</span>
-                    <span class="brain-label">Evaluation Signals</span>
-                </div>
-                <div class="brain-detail">
-                    Decision rows: <b>${decisions.length}</b> · Afternoon signal accuracy: <b>${accuracyPct}</b><br>
-                    Service: <b>${service.running ? 'RUNNING' : 'STOPPED'}</b>${service.polls != null ? ` · Poll #${service.polls}` : ''}${service.lastPoll ? ` · Last poll ${service.lastPoll}` : ''}<br>
-                    Day evaluation: <b style="color:${(incompleteSession || incompleteH2MarketData) ? 'var(--warn)' : (evaluationDone ? 'var(--green)' : (evaluationRunning ? 'var(--warn)' : (evaluationRetryable ? 'var(--warn)' : 'var(--text)')))}">${incompleteSession ? 'INCOMPLETE_SESSION' : ((incompleteIdentity || incompleteH2MarketData) ? evaluationPhaseRaw : (evaluationDone ? (researchOnlyEvaluation ? 'RESEARCH EVALUATION COMPLETE · 0 training labels' : 'EVALUATION_DATE_RECORDED') : (evaluationRunning ? (evaluationPhaseLabel || 'RUNNING') : (evaluationAttempt.failed ? evaluationAttempt.phase : (evaluationRetryable ? 'RETRYABLE' : 'PENDING')))))}</b> · Labels saved: <b style="color:${labelsSaved ? 'var(--green)' : (labelsSavedKnown ? 'var(--warn)' : 'var(--text)')}">${labelsSavedText}</b> · Evidence ready: <b style="color:${evidenceReady ? 'var(--green)' : 'var(--warn)'}">${evidenceReady ? 'YES' : 'NO'}</b> · Model trained this run: <b>${modelTrained ? 'YES' : 'NO'}</b> · Model validated: <b>${modelValidated ? 'YES' : 'NO'}</b> · New Paper model active: <b>${paperModelActive ? 'YES' : 'NO'}</b> · C3: <b style="color:${c3StaleForTarget ? 'var(--warn)' : (c3Verified ? 'var(--green)' : (c3Failed ? 'var(--danger)' : (c3Ineligible ? 'var(--warn)' : 'var(--text)')))}">${c3StaleForTarget ? 'STALE/UNAVAILABLE' : (c3Verified ? 'VERIFIED' : (c3Failed ? 'FAILED' : (c3Ineligible ? (c3Phase === 'SKIPPED_NO_FRAMES' ? 'SKIPPED_NO_FRAMES' : 'INELIGIBLE') : (c3Pending ? (c3Phase || 'PENDING') : (c3Phase || 'PENDING')))))}</b>${evaluationTargetDate ? ` · Session: <b>${evaluationTargetLabel || evaluationTargetDate}</b>` : ''}${evaluationOutcomeCount != null ? ` · ${mlOutcomeCountLabel(service)}: <b>${evaluationOutcomeCount}</b>` : ''}${evaluationProducedCount != null ? ` · Produced: <b>${evaluationProducedCount}</b>` : ''}${evaluationProgressTotal > 0 && !postCloseArtifactsPending ? ` · Progress: <b>${evaluationProgressText}</b>` : ''}${evaluationMessage ? `<br>${postCloseArtifactsPending ? `Waiting for post-close evaluation for ${evaluationTargetLabel || evaluationTargetDate || 'today'}.` : evaluationMessage}` : ''}${evaluationAlarmFiredForTarget ? `<br><span style="color:var(--accent)">Evaluation alarm fired for this session${evaluationAutoStartForTarget ? ` · Auto-start: ${escapeHtml(evaluationAutoStartStatus || 'UNKNOWN')}` : ''}</span>` : ''}${evaluationAutoStartPending ? `<br><span style="color:var(--warn)">Evaluation alarm fired, but no auto-start state was recorded. Treat this as scheduler evidence, not a completed evaluation.</span>` : ''}${evaluationAutoStartFailed ? `<br><span style="color:var(--warn)">Evaluation auto-start failed: ${escapeHtml(evaluationAutoStartError || 'unknown error')}</span>` : ''}${incompleteSession ? `<br><span style="color:var(--warn)">${escapeHtml(evaluationIncompleteMessage)}</span>${evaluationForceAllowed ? `<br><span style="color:var(--accent)">Force evaluation is available for advisory-only analysis. This session is excluded from promotion gates.</span>` : ''}` : ''}${teacherReportPendingNotFailed ? `<br><span style="color:var(--accent)">Teacher research artifact pending until post-close evaluation completes.</span>` : (teacherResearchStatus === 'FAILED' ? `<br><span style="color:var(--warn)">Teacher research artifact failed: ${escapeHtml(teacherResearchError || 'unknown error')}. Retry evaluation to rebuild teacher evidence.</span>` : '')}${evaluationRetryable ? `<br><span style="color:var(--warn)">Recovery is available. Retry will resume from the last completed batch or replay the final save step.</span>` : ''}${incompleteIdentity ? `<br><span style="color:var(--danger)">${escapeHtml(identityCoverage.description)}${identityCoverage.error ? ` ${escapeHtml(identityCoverage.error)}` : ''} Labels are not saved. Retry is available and will preserve the selected session.</span>` : ''}${evaluationDone && researchOnlyEvaluation ? `<br><span style="color:var(--accent)">Research evaluation complete: research outcomes were persisted, but no chosen trade decisions were labelable, so 0 training labels were saved and no model was trained. Green here refers to research persistence only, not training readiness.</span>` : ''}${incompleteH2MarketData ? `<br><span style="color:var(--danger)">Closing-window option marks are incomplete. Labels are not saved, C3 is not started, and no price is fabricated.</span>` : ''}${evaluationDone && evaluationOutcomeCount === 0 && (evaluationProducedCount || 0) > 0 ? `<br><span style="color:var(--warn)">Evaluation produced rows, but none were persisted to Supabase.</span>` : ''}${evaluationDone && (evaluationProducedCount || 0) === 0 && !incompleteSession ? `<br><span style="color:var(--warn)">No evaluable shadow teacher labels were produced from the saved recommendations for this session.</span>` : ''}${labelsSaved && c3Failed ? `<br><span style="color:var(--warn)">Labels saved, but C3 percentile finalization FAILED — evidence preparation is incomplete.</span>` : ''}${labelsSaved && c3Ineligible ? `<br><span style="color:var(--accent)">Labels saved; C3 marked ineligible from original evidence (no fabricated rows). Evidence ready only if every applicable stage is verified or explicitly ineligible. This does not mean the model trained.</span>` : ''}${c3Ineligible && c3Reason ? `<br><span style="color:var(--warn)">C3 ineligible reason: ${escapeHtml(c3ReasonCode ? `${c3ReasonCode}: ${c3Reason}` : c3Reason)}</span>` : ''}${c3Failed && (service.c3FinalizationError || c3Reason) ? `<br><span style="color:var(--danger)">C3 failed: ${escapeHtml(String(service.c3FinalizationError || c3Reason))}</span>` : ''}${c3StaleForTarget ? `<br><span style="color:var(--warn)">C3 status belongs to session ${escapeHtml(c3SessionDate)}, not the selected evaluation target ${escapeHtml(evaluationTargetDate)}. Treating C3 as unavailable for this target.</span>` : ''}${researchNoGradeableTeacherOutcomes ? `<br><span style="color:var(--warn)">Persisted rows exist, but 0 gradeable teacher outcomes passed integrity checks. Expectancy-style summaries are blocked for this session.</span>` : ''}
-                    ${researchOnlyEvaluation ? '<br><span style="color:var(--warn)">Research outcomes were verified, but no trade decisions were labelable. No training labels were saved.</span>' : ''}
-                    ${evaluationFailureDetails}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:${researchOk ? 'var(--accent)' : 'var(--warn)'}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🔬</span>
-                    <span class="brain-label">Daily Teacher Research</span>
-                </div>
-                <div class="brain-detail">
-                    ${researchOk ? `
-                        Session: <b>${formatSessionDateLabel(teacherResearchReport.session_date) || teacherResearchReport.session_date || '--'}</b> · Snapshots: <b>${Number(teacherResearchReport.snapshot_count || 0)}</b> · Outcomes: <b>${Number(teacherResearchReport.outcome_count || 0)}</b><br>
-                        Market: VIX <b>${researchFmt(researchVix.avg, 2)}</b> (${researchFmt(researchVix.min, 2)}-${researchFmt(researchVix.max, 2)}) · BNF Δ <b>${researchFmt(researchBnf.change, 1)}</b> <br>
-                        Chosen: <b>${researchCountPairs(researchPrimaryCounts)}</b> · Full menu: <b>${researchCountPairs(researchGeneratedCounts)}</b><br>
-                        Chosen teacher: <b>${Number(researchPrimary.rows || 0)}</b> rows · <b>${researchFmt(researchPrimary.avg_r, 2, 'R')}</b> avg · Teacher target hit <b>${researchFmt(researchPrimary.success_rate_pct, 1, '%')}</b><br>
-                        Best available: chosen best <b>${Number(researchPvb.primary_was_best || 0)}/${Number(researchPvb.snapshots_compared || 0)}</b> · Better candidate <b>${Number(researchPvb.better_candidate_available || 0)}</b> · Uplift <b>${researchFmt(researchPvb.avg_best_minus_primary_r, 3, 'R')}</b><br>
-                        Stage 2A shadow: compared <b>${Number(researchStage2A.shadow_compared || 0)}</b> · top changed <b>${Number(researchStage2A.shadow_top_changed || 0)}</b>${researchStage2A.shadow_change_rate_pct != null ? ` (${researchFmt(researchStage2A.shadow_change_rate_pct, 1, '%')})` : ''} · covered snapshots <b>${Number(researchStage2A.covered_snapshot_count || 0)}</b><br>
-                        Stage 2A chosen coverage: <b>${researchStage2ACoverageLine}</b> · modes <b>${researchStage2AModeLine}</b><br>
-                        Best family: <b>${researchCountPairs(researchBestCounts)}</b><br>
-                        Strategy outcomes: <b>${researchStrategyLine}</b>${researchNoGradeableTeacherOutcomes ? `<br><span style="color:var(--warn)">No gradeable teacher outcomes were available in this session.${researchFailIntegrityRows > 0 ? ` ${researchFailIntegrityRows} rows failed integrity.` : ''}</span>` : ''}${researchGradeableTeacherRows > 0 && researchGradeablePrimaryRows === 0 ? `<br><span style="color:var(--warn)">Teacher outcomes exist, but none belong to chosen primary rows yet.</span>` : ''}
-                    ` : `
-                        ${researchPendingMessage}
-                    `}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:${classAGateColor}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧪</span>
-                    <span class="brain-label">Class A Correctness Gate</span>
-                </div>
-                <div class="brain-detail">
-                    Session: <b>${teacherResearchReport?.session_date || evaluationTargetLabel || evaluationTargetDate || '--'}</b> · Status: <b style="color:${classAGateColor}">${classAGateDisplay}</b><br>
-                    Chosen snapshots: <b>${Number(classAGate?.primary_snapshot_count || 0)}</b> · Generated-ready: <b>${Number(classAGate?.generated_menu_ready_count || 0)}</b> · Rejected-ready: <b>${Number(classAGate?.rejected_menu_ready_count || 0)}</b><br>
-                    Context-ready: <b>${Number(classAGate?.context_ready_count || 0)}</b> · Comparison-ready: <b>${Number(classAGate?.comparison_ready_count || 0)}</b><br>
-                    Outcome rows: <b>${Number(classAGate?.outcome_count || 0)}</b> · Chosen rows: <b>${Number(classAGate?.primary_outcome_count || 0)}</b>${classANoBaseline ? `<br><span style="color:var(--accent)">No chosen (primary) recommendation existed in this session, so there is no chosen baseline to compare against the menu. Outcome readback and integrity checks passed for session ${escapeHtml(classAProof.sessionDate)}${classAProof.runId ? ` · run ${escapeHtml(classAProof.runId)}` : ''}${classAProof.runTied ? '' : ' (report carries no run identity; bound by session date and verified current-run persistence)'}. This is a comparison status only: not a profitability result and not a training success.</span>${classAProof.scopeNote ? `<br><span style="color:var(--text)">${escapeHtml(classAProof.scopeNote)}</span>` : ''}` : (classANoBaselineUnverified ? `<br><span style="color:var(--warn)">No chosen (primary) recommendation existed in this session, so there is no chosen baseline. Outcome readback is UNVERIFIED for this report: ${escapeHtml(classAProof.reasons.join('; '))}. No readback assurance is claimed; this is not a profitability or training result.</span>` : (String(classAGateStatus || '').toUpperCase() === 'FAIL' && Number(classAGate?.primary_outcome_count || 0) === 0 && Number(classAGate?.outcome_count || 0) > 0 ? `<br><span style="color:var(--warn)">Comparison blocked: no chosen (primary) recommendation existed in this session${researchFailIntegrityRows > 0 ? `, and ${researchFailIntegrityRows} outcome rows failed integrity` : ''}${(!researchOk || Number(evaluationOutcomeCount || 0) === 0) ? ', and outcome readback is not verified' : ''}${classAProof.state === 'FAILED' ? `, and ${escapeHtml(classAProof.reasons.join('; '))}` : ''}. FAIL is kept; this is not a training or profitability result.</span>` : ''))}${postCloseArtifactsPending ? `<br><span style="color:var(--accent)">This gate is evaluated only after post-close teacher research is generated for today's session.</span>` : ''}${incompleteSession ? `<br><span style="color:var(--accent)">No class-A comparison applies because this session failed integrity checks before normal evaluation.</span>` : ''}${evaluationEmptySession || classAGate?.no_class_a_session ? `<br><span style="color:var(--accent)">No class-A comparison applies for this session because the brain produced no evaluable candidate legs.</span>` : ''}${classAGateHasData && classAGateStatus !== 'N/A' ? `<br><span style="color:${classAGateReady ? 'var(--green)' : 'var(--warn)'}">${classAGateReady ? 'Baseline is complete enough for tomorrow comparison.' : 'Baseline is not complete for tomorrow comparison yet.'}</span>` : ''}${classAGateBlocked.length > 0 ? `<br><span style="color:var(--warn)">Blocked: ${classAGateBlocked.join(' · ')}</span>` : ''}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:${stage2aAuditColor}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧭</span>
-                    <span class="brain-label">Stage 2A Shadow Audit</span>
-                </div>
-                <div class="brain-detail">
-                    ${stage2aAuditReady ? `
-                        Session: <b>${formatSessionDateLabel(teacherResearchReport.session_date) || teacherResearchReport.session_date || '--'}</b> · Status: <b style="color:${stage2aAuditColor}">${escapeHtml(stage2aAuditStatus)}</b><br>
-                        Snapshots: <b>${Number(researchStage2A.snapshot_count || 0)}</b> · Table-ready: <b>${Number(researchStage2A.table_ready_count || 0)}</b><br>
-                        Shadow compared: <b>${Number(researchStage2A.shadow_compared || 0)}</b> · Top changed: <b>${Number(researchStage2A.shadow_top_changed || 0)}</b> · Change rate: <b>${stage2aAuditChangeRateText}</b><br>
-                        Covered snapshots: <b>${Number(researchStage2A.covered_snapshot_count || 0)}</b> · Positive snapshots: <b>${Number(researchStage2A.positive_snapshot_count || 0)}</b> · Hard WAITs: <b>${Number(researchStage2A.hard_wait_count || 0)}</b><br>
-                        Chosen coverage: <b>${researchStage2ACoverageLine}</b><br>
-                        Avg chosen teacher bucket n: <b>${stage2aAuditAvgBucketText}</b> · Avg chosen teacher R: <b>${stage2aAuditAvgTeacherRText}</b><br>
-                        Modes seen: <b>${researchStage2AModeLine}</b>${stage2aAuditBlocked.length > 0 ? `<br><span style="color:var(--warn)">Blocked: ${stage2aAuditBlocked.map(x => escapeHtml(String(x))).join(' · ')}</span>` : ''}
-                    ` : `
-                        ${stage2aAuditPendingMessage}
-                    `}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--warn)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧭</span>
-                    <span class="brain-label">${historicalMlView ? 'Historical Snapshot Diagnostics' : 'Candidate Pipeline Diagnostics'}</span>
-                </div>
-                <div class="brain-detail">
-                    ${incompleteSession ? `
-                        Session: <b>${evaluationTargetLabel || evaluationTargetDate}</b><br>
-                        Candidate diagnostics are advisory only because this session failed integrity checks before normal evaluation.
-                    ` : ((historicalMlView || evaluatedSessionView) && candidateDiagnostics.source === 'live_brain_result') ? `
-                        Session: <b>${evaluationTargetLabel || evaluationTargetDate}</b><br>
-                        Saved snapshot diagnostics were not available for this evaluated session.<br>
-                        Current live candidate diagnostics are hidden here to avoid mixing closed-market live state with evaluated-session evidence.
-                    ` : `
-                        Source: <b>${candidateDiagnostics.source}</b>${candidateDiagnostics.latestPollTime ? ` · Snapshot ${candidateDiagnostics.latestPollTime}` : ''} (all counters below are from this source)<br>
-                        ${candidateDiagnostics.liveDiagnostics && (historicalMlView || evaluatedSessionView) ? `<span style="color:var(--accent)">Current live brain diagnostics exist but are hidden here so they are not mixed with this saved-session evidence.</span><br>` : ''}${candidateDiagnostics.liveDiagnostics && !(historicalMlView || evaluatedSessionView) ? `<span style="color:var(--accent)">Live brain now (separate, not part of the saved snapshot): authority ${candidateDiagnostics.liveDiagnostics.authorityActive ? 'ACTIVE' : 'inactive'} · BNF <b>${candidateDiagnostics.liveDiagnostics.menu.BNF}</b> · watchlist <b>${candidateDiagnostics.liveDiagnostics.watchlistCount}</b></span><br>` : ''}
-                        ${candidateDiagnostics.authorityActive ? `
-                        Index authority menu (decides admission) · latest: BNF <b>${candidateDiagnostics.authorityLatest.BNF}</b> · day (${candidateDiagnostics.loadedSnapshotCount} loaded saved snapshot${candidateDiagnostics.loadedSnapshotCount === 1 ? '' : 's'}): BNF <b>${candidateDiagnostics.authorityDay.BNF}</b> (BNF only)<br>
-                        <span style="color:var(--accent)">New entries stop after 15:15 IST: a snapshot taken after the cutoff shows 0 authority candidates by design, not a day-wide result.</span><br>
-                        Authority watchlist (the constructed authority candidates, not legacy): <b>${candidateDiagnostics.watchlistCount}</b><br>
-                        Legacy generator · <b>evidence only</b> (retired; it neither builds nor blocks the authority menu): retained rejection stats <b>${candidateDiagnostics.legacyEvidence.rejected}</b><br>
-                        Legacy trace accepted: <b>${candidateDiagnostics.acceptedTrace}</b> · Legacy trace rejected: <b>${candidateDiagnostics.rejectedTrace}</b><br>
-                        ${candidateDiagnostics.skipReason ? `Legacy skip reason: <b>${candidateDiagnostics.skipReason}</b>${candidateDiagnostics.skipReasonCode ? ` (${candidateDiagnostics.skipReasonCode})` : ''}<br>` : ''}
-                        Legacy by index: <b>${diagnosticIndexText}</b><br>
-                        Legacy rejection stages (evidence only): <b>${diagnosticStageText}</b><br>
-                        Legacy rejection reasons (evidence only): <b>${diagnosticReasonText}</b>
-                        ` : `
-                        Generated: <b>${candidateDiagnostics.generatedCount}</b> · Watchlist: <b>${candidateDiagnostics.watchlistCount}</b> · Rejected: <b>${candidateDiagnostics.rejectedCount}</b><br>
-                        Trace accepted: <b>${candidateDiagnostics.acceptedTrace}</b> · Trace rejected: <b>${candidateDiagnostics.rejectedTrace}</b><br>
-                        ${candidateDiagnostics.skipReason ? `Skip reason: <b>${candidateDiagnostics.skipReason}</b>${candidateDiagnostics.skipReasonCode ? ` (${candidateDiagnostics.skipReasonCode})` : ''}<br>` : ''}
-                        By index: <b>${diagnosticIndexText}</b><br>
-                        Top rejection stages: <b>${diagnosticStageText}</b><br>
-                        Top rejection reasons: <b>${diagnosticReasonText}</b>
-                        ${candidateDiagnostics.generatedCount === 0 && candidateDiagnostics.rejectedCount > 0 ? `<br><span style="color:var(--warn)">The brain saw candidate attempts, but none survived the gate waterfall into generated/watchlist payloads.</span>` : ''}
-                        ${candidateDiagnostics.generatedCount === 0 && candidateDiagnostics.rejectedCount === 0 && candidateDiagnostics.skipReason ? `<br><span style="color:var(--warn)">Generation was skipped before the gate waterfall. Fix the upstream contract named in the skip reason.</span>` : ''}
-                        `}
-                    `}
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧪</span>
-                    <span class="brain-label">Teacher v1 Shadow Review</span>
-                </div>
-                <div class="brain-detail">
-                    Chosen rows: <b>${teacherLaneTotal}</b> · Distinct sessions: <b>${teacherDistinctSessions != null ? teacherDistinctSessions : '--'}</b> · Teacher target hit: <b>${teacherLaneTotal > 0 ? `${teacherSuccessRatePct.toFixed(1)}%` : '--'}</b> · Net profitable: <b>${teacherNetProfitableRate != null && teacherLaneTotal > 0 ? `${Number(teacherNetProfitableRate).toFixed(1)}%` : '--'}</b> · Sample: <b>${teacherSampleUncertain ? 'UNCERTAIN' : 'MULTI-SESSION'}</b>${teacherProfitabilityVerdict ? ` · Profitability verdict: <b>${escapeHtml(String(teacherProfitabilityVerdict))}</b>` : ''}<br>
-                    Expectancy: <b>${teacherLaneTotal > 0 ? `${teacherExpectancyR.toFixed(2)}R` : '--'}</b> · Break-even win rate: <b>${teacherLaneTotal > 0 ? `${teacherBreakEvenPct.toFixed(1)}%` : '--'}</b><br>
-                    Avg captured: <b>${teacherLaneTotal > 0 ? `${teacherAvgCapturedPct.toFixed(1)}%` : '--'}</b> · Bucket gate: <b>${teacherBucketCount > 0 ? `${teacherTradeableBucketCount}/${teacherBucketCount}` : '--'}</b>${teacherBucketCount > 0 && !teacherSampleUncertain ? ` · Verdict: <b style="color:${teacherWorthTrading ? 'var(--green)' : 'var(--warn)'}">${teacherWorthTrading ? 'POSITIVE EXPECTANCY' : 'NOT WORTH RISK YET'}</b>` : (teacherBucketCount > 0 ? ' · Verdict withheld: <b>INSUFFICIENT SESSIONS</b>' : '')}<br>
-                    Label version: <b>${summaryTeacher?.labelVersion || 'teacher_v1'}</b> · Scope: <b>managed exit, chosen-candidate view</b>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--warn)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">⚖️</span>
-                    <span class="brain-label">Old vs Honest Teacher</span>
-                </div>
-                <div class="brain-detail">
-                    Legacy chosen win rate: <b>${comparisonLegacyRows > 0 ? `${comparisonLegacyWinRatePct.toFixed(1)}%` : '--'}</b> · Teacher target hit: <b>${comparisonTeacherRows > 0 ? `${comparisonTeacherSuccessRatePct.toFixed(1)}%` : '--'}</b><br>
-                    Honest expectancy: <b>${comparisonTeacherRows > 0 ? `${comparisonTeacherExpectancyR.toFixed(2)}R` : '--'}</b> · Honest BE win rate: <b>${comparisonTeacherRows > 0 ? `${comparisonTeacherBreakEvenPct.toFixed(1)}%` : '--'}</b><br>
-                    Delta: <b style="color:${comparisonWinRateDeltaPts >= 0 ? 'var(--green)' : 'var(--warn)'}">${comparisonTeacherRows > 0 ? `${comparisonWinRateDeltaPts.toFixed(1)} pts` : '--'}</b> · Scope: <b>${summaryComparison?.scope || 'primary_only_old_vs_teacher_shadow'}</b>
-                </div>
-                <div style="overflow-x:auto;margin-top:8px">
-                    <table style="width:100%;border-collapse:collapse;font-size:12px">
-                        <thead>
-                            <tr>
-                                <th style="text-align:left;padding:6px 4px;color:var(--text-muted)">Lane</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Old WR</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Teacher SR</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Exp R</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">BE win</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${[
-                                ['BNF_intraday', 'BNF intraday'],
-                                ['BNF_swing', 'BNF swing']
-                            ].map(([key, label]) => {
-                                const row = summaryComparisonLanes[key] || {};
-                                const oldWr = Number(row.legacyLabeled || 0) > 0 ? `${Number(row.legacyWinRatePct || 0).toFixed(1)}%` : '--';
-                                const newSr = Number(row.teacherRows || 0) > 0 ? `${Number(row.teacherSuccessRatePct || 0).toFixed(1)}%` : '--';
-                                const expR = Number(row.teacherRows || 0) > 0 ? `${Number(row.teacherExpectancyR || 0).toFixed(2)}R` : '--';
-                                const beWr = Number(row.teacherRows || 0) > 0 ? `${Number(row.teacherBreakEvenWinRatePct || 0).toFixed(1)}%` : '--';
-                                return `
-                                    <tr>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border)"><b>${label}</b></td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${oldWr}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${newSr}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${expR}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${beWr}</td>
-                                    </tr>
-                                `;
-                            }).join('')}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--green)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🎯</span>
-                    <span class="brain-label">Paper Training Progress</span>
-                </div>
-                <div class="brain-detail">
-                    Verified chosen training labels (this session): <b>${labeledCount}</b> · Win rate: <b>${labeledWinRate}</b><br>
-                    Verified chosen wins (this session): <b>${trainingProgress.winCountText}</b><br>
-                    Status: <b>${trainingProgress.statusText}</b><br>
-                    ${trainingProgress.perIndexHtml}
-                    ${trainingProgress.researchHtml}
-                    Scope: <b>${escapeHtml(trainingProgress.scopeText)}</b> · Source: <b>${escapeHtml(trainingProgress.sourceText)}</b>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧭</span>
-                    <span class="brain-label">4-Lane Teacher Matrix</span>
-                </div>
-                <div class="brain-detail">
-                    Teacher metrics are expectancy-first. Teacher target hit means the managed exit actually captured the target; net profitability is reported separately.
-                    ${teacherLaneTotal === 0 ? `<br><span style="color:var(--warn)">No teacher_v1 chosen rows are available yet for lane-level reporting.</span>` : ''}
-                </div>
-                <div style="overflow-x:auto;margin-top:8px">
-                    <table style="width:100%;border-collapse:collapse;font-size:12px">
-                        <thead>
-                            <tr>
-                                <th style="text-align:left;padding:6px 4px;color:var(--text-muted)">Lane</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Rows</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Teacher target hit</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Exp R</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">BE win</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Worth</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${[
-                                ['BNF_intraday', 'BNF intraday'],
-                                ['BNF_swing', 'BNF swing']
-                            ].map(([key, label]) => {
-                                const lane = teacherLaneStats[key] || {};
-                                const successRate = Number.isFinite(lane.successRatePct) && lane.rows > 0 ? `${lane.successRatePct.toFixed(1)}%` : '--';
-                                const expectancy = Number.isFinite(lane.expectancyR) && lane.rows > 0 ? `${lane.expectancyR.toFixed(2)}R` : '--';
-                                const breakEven = Number.isFinite(lane.breakEvenWinRatePct) && lane.rows > 0 ? `${lane.breakEvenWinRatePct.toFixed(1)}%` : '--';
-                                const worth = lane.rows > 0 ? (lane.sampleUncertain ? 'UNCERTAIN' : (lane.worthTrading ? 'YES' : 'NO')) : '--';
-                                return `
-                                    <tr>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border)"><b>${label}</b></td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${lane.rows || 0}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${successRate}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${expectancy}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${breakEven}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right;color:${lane.worthTrading && !lane.sampleUncertain ? 'var(--green)' : 'var(--warn)'}">${worth}</td>
-                                    </tr>
-                                `;
-                            }).join('')}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧩</span>
-                    <span class="brain-label">Chosen vs Candidate Menu</span>
-                </div>
-                <div class="brain-detail">
-                    This view shows the chosen candidate and the remaining evaluated alternatives for the same session. Both are important evidence: chosen rows show what the brain selected, while alternatives show what else was available.
-                    <br>
-                    Session rows: <b>${recommendationMixTotal}</b>
-                </div>
-                <div style="overflow-x:auto;margin-top:8px">
-                    <table style="width:100%;border-collapse:collapse;font-size:12px">
-                        <thead>
-                            <tr>
-                                <th style="text-align:left;padding:6px 4px;color:var(--text-muted)">Lane</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Rows</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Chosen</th>
-                                <th style="text-align:right;padding:6px 4px;color:var(--text-muted)">Alternatives</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${[
-                                ['BNF_intraday', 'BNF intraday'],
-                                ['BNF_swing', 'BNF swing']
-                            ].map(([key, label]) => {
-                                const lane = summaryRecommendationMix[key] || {};
-                                const rows = Number(lane.rows || 0);
-                                const primaryRows = Number(lane.primaryRows || 0);
-                                const secondaryRows = Number(lane.secondaryRows || 0);
-                                return `
-                                    <tr>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border)"><b>${label}</b></td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${rows}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${primaryRows}</td>
-                                        <td style="padding:6px 4px;border-top:1px solid var(--border);text-align:right">${secondaryRows}</td>
-                                    </tr>
-                                `;
-                            }).join('')}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent)">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧩</span>
-                    <span class="brain-label">Execution Infra State</span>
-                </div>
-                <div class="brain-detail">
-                    Instrument keys: <b>${infra.instrumentKeyPresentRows || 0}/${infra.instrumentKeyRows || 0}</b> · Flow: <b>${infra.instrumentKeyFlowOk ? 'OK' : 'MISSING'}</b><br>
-                    Token: <b>${infra.tokenReady ? 'READY' : 'MISSING'}</b> · Sandbox: <b>${infra.sandboxEnabled ? 'ON' : 'OFF'}</b> · Proxy: <b>${infra.proxyConfigured ? 'CONFIGURED' : 'NOT SET'}</b><br>
-                    Readiness: Paper <b>${infra.paperReady ? 'READY' : 'WAIT'}</b> · Sandbox <b>${infra.sandboxReady ? 'READY' : 'WAIT'}</b> · Live <b>${infra.liveReady ? 'READY' : 'WAIT'}</b>
-                    ${infra.error ? `<br><span style="color:var(--danger)">Error: ${infra.error}</span>` : ''}
-                </div>
-            </div>
-        </section>
-    `;
-
-    html += `
-        <section class="section">
-            <h2>⚙️ ML Controls</h2>
-            <div class="v1-trade-btns" style="margin-top:0">
-                <button onclick="triggerRefreshMLStatus()" class="btn-primary" style="flex:1;padding:8px 10px;font-size:12px">↻ Refresh Status</button>
-                <button onclick="triggerMLRetrain()" class="btn-paper" style="flex:1;padding:8px 10px">📊 ML Status</button>
-                <button onclick="${evaluationButtonAction}" class="btn-paper" style="flex:1;padding:8px 10px;font-size:12px;${evaluationButtonDisabled ? 'opacity:.55;pointer-events:none' : ''}" ${evaluationButtonDisabled ? 'disabled' : ''}>${evaluationButtonText}</button>
-            </div>
-            ${mlStatusRefreshText ? `<div class="brain-detail" style="margin-top:6px;color:var(--text-muted)">Status refreshed: ${mlStatusRefreshText}</div>` : ''}
-            <div class="brain-card" style="border-left-color:var(--accent);margin-top:8px">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🛠</span>
-                    <span class="brain-label">Execution Settings</span>
-                </div>
-                <div class="brain-detail">
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
-                        <button onclick="setExecutionSandboxFromUI(true)" class="btn-primary" style="padding:7px 10px;font-size:11px;${infra.sandboxEnabled ? '' : 'opacity:.75'}">Sandbox ON</button>
-                        <button onclick="setExecutionSandboxFromUI(false)" class="btn-paper" style="padding:7px 10px;font-size:11px;${infra.sandboxEnabled ? 'opacity:.75' : ''}">Sandbox OFF</button>
-                    </div>
-                    <div style="margin-top:8px">
-                        <input id="execution-proxy-url" type="text" class="input-field" placeholder="https://your-relay-host:8443" value="${String(proxyUrl).replace(/"/g, '&quot;')}">
-                        <div class="v1-trade-btns" style="margin-top:6px">
-                            <button onclick="saveOrderProxyUrlFromUI()" class="btn-primary" style="padding:7px 10px;font-size:11px">Save Proxy URL</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent);margin-top:8px">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🔔</span>
-                    <span class="brain-label">Notification Routing</span>
-                </div>
-                <div class="brain-detail">
-                    Trading notification transport is controlled here. Shadow records the brain contract without dispatching a user alert.
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
-                        <button onclick="setNotificationTransportModeFromUI('live')" class="btn-primary" style="padding:7px 10px;font-size:11px;${notificationMode === 'live' ? '' : 'opacity:.75'}">Live ON</button>
-                        <button onclick="setNotificationTransportModeFromUI('shadow')" class="btn-paper" style="padding:7px 10px;font-size:11px;${notificationMode === 'shadow' ? '' : 'opacity:.75'}">Shadow ONLY</button>
-                    </div>
-                    <div style="margin-top:6px;color:var(--text-muted)">
-                        Current mode: <b>${escapeHtml(notificationMode.toUpperCase())}</b>${notificationNotify ? ` · Last contract dispatched: <b>${notificationDispatched ? 'YES' : 'NO'}</b>` : ''}
-                    </div>
-                </div>
-            </div>
-            <div class="brain-card" style="border-left-color:var(--accent);margin-top:8px">
-                <div class="brain-card-header">
-                    <span class="brain-icon">🧭</span>
-                    <span class="brain-label">Stage 2A Teacher Guard</span>
-                </div>
-                <div class="brain-detail">
-                    Paper mode applies covered teacher expectancy as a bounded ranking modifier. It never creates a hard WAIT; unseen, thin, and low-confidence buckets remain neutral.
-                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
-                        <button onclick="setStage2AGuardModeFromUI('off')" class="btn-paper" style="padding:7px 10px;font-size:11px;${stage2aMode === 'off' ? '' : 'opacity:.75'}">Off</button>
-                        <button onclick="setStage2AGuardModeFromUI('paper')" class="btn-primary" style="padding:7px 10px;font-size:11px;${stage2aMode === 'paper' ? '' : 'opacity:.75'}">Paper active</button>
-                        <button onclick="setStage2AGuardModeFromUI('shadow')" class="btn-paper" style="padding:7px 10px;font-size:11px;${stage2aMode === 'shadow' ? '' : 'opacity:.75'}">Shadow</button>
-                        <button onclick="setStage2AGuardModeFromUI('live')" class="btn-paper" style="padding:7px 10px;font-size:11px;${stage2aMode === 'live' ? '' : 'opacity:.75'}">Live</button>
-                    </div>
-                    <div style="margin-top:6px;color:var(--text-muted)">
-                        Current mode: <b>${escapeHtml(stage2aMode.toUpperCase())}</b> · Table: <b>${stage2aTableReady ? 'READY' : 'WAIT'}</b> · ${stage2aCoverageText}
-                        ${stage2a.shadow_changes_top === true ? `<br>Shadow top changed: <b>${escapeHtml(stage2aDetTop)}</b> → <b>${escapeHtml(stage2aShadowTop)}</b>` : ''}
-                        ${stage2a.hard_wait_triggered === true ? `<br><span style="color:var(--warn)">Teacher guard forced WAIT: ${escapeHtml(String(stage2a.hard_wait_reason || 'no_positive_teacher_bucket'))}</span>` : ''}
-                    </div>
-                </div>
-            </div>
-            <div class="brain-detail" style="margin-top:8px;color:var(--text-muted)">
-                Paper is the default. Live retains the legacy hard-WAIT experiment and is not required for paper trading.
-            </div>
-        </section>
-    `;
-
-    html += `
-        <section class="section">
-            <h2>🤖 Gemini Evaluator</h2>
-            <div class="brain-card" style="border-left-color:${STATE.evaluatorError ? 'var(--danger)' : 'var(--accent)'}">
-                <div class="brain-card-header">
-                    <span class="brain-icon">◉</span>
-                    <span class="brain-label">Oracle Job State</span>
-                    <span class="brain-strength" style="color:${STATE.evaluatorBusy ? 'var(--warn)' : (STATE.evaluatorError ? 'var(--danger)' : 'var(--accent)')}">${evaluatorStatus}</span>
-                </div>
-                <div class="brain-detail">
-                    Job: <b>${evaluatorJob?.job_id || '--'}</b> · Proposals: <b>${evaluatorJob?.proposal_count ?? evaluatorProposalCount}</b> · Approved live branches: <b>${approvedBranchCount}</b><br>
-                    Window: <b>${escapeHtml(evaluatorWindow)}</b> · Last check: <b>${escapeHtml(evaluatorLastCheck)}</b>
-                    ${STATE.evaluatorError ? `<br><span style="color:var(--danger)">Error: ${escapeHtml(STATE.evaluatorError)}</span>` : ''}
-                    ${evaluatorJob?.error ? `<br><span style="color:var(--danger)">Oracle: ${escapeHtml(evaluatorJob.error)}</span>` : ''}
-                </div>
-            </div>
-            <div class="v1-trade-btns" style="margin-top:8px">
-                <button onclick="triggerGeminiEvaluation(['BNF'])" class="btn-primary" style="flex:1;padding:8px 10px;font-size:12px;${STATE.evaluatorBusy ? 'opacity:.55;pointer-events:none' : ''}" ${STATE.evaluatorBusy ? 'disabled' : ''}>🚀 Run 30D Review</button>
-                <button onclick="STATE.evaluatorJob?.job_id && refreshEvaluatorJobStatus(STATE.evaluatorJob.job_id)" class="btn-paper" style="flex:1;padding:8px 10px;font-size:12px;${evaluatorJob?.job_id ? '' : 'opacity:.55;pointer-events:none'}" ${evaluatorJob?.job_id ? '' : 'disabled'}>🔄 Refresh Oracle</button>
-                <button onclick="loadApprovedBranchProposals(true).then(() => renderAll())" class="btn-paper" style="flex:1;padding:8px 10px;font-size:12px">📥 Reload Approved</button>
-            </div>
-            <div class="brain-detail" style="margin-top:8px;color:var(--text-muted)">
-                Gemini remains offline and advisory. Oracle output never auto-activates. Only approved proposals are synced into the live brain.
-            </div>
-            <div style="margin-top:10px">
-                ${(STATE.evaluatorProposals || []).length ? STATE.evaluatorProposals.map(row => {
-                    const p = normalizeProposalRow(row);
-                    const reviewLocked = String(p.status || '').toLowerCase() === 'approved';
-                    const rejected = String(p.status || '').toLowerCase() === 'rejected';
-                    return `
-                        <div class="brain-card" style="border-left-color:${reviewLocked ? 'var(--green)' : 'var(--warn)'};margin-bottom:8px">
-                            <div class="brain-card-header">
-                                <span class="brain-icon">•</span>
-                                <span class="brain-label">${escapeHtml(p.proposalId || p.rowId || 'proposal')}</span>
-                                <span class="brain-strength">${escapeHtml(`${p.indexKey} · ${p.priority || 'priority?'}`)}${reviewLocked ? ' · LIVE' : (rejected ? ' · REJECTED' : '')}</span>
-                            </div>
-                            <div class="brain-detail">
-                                <b>${escapeHtml(p.category || 'proposal')}</b>${p.hypothesis ? ` · ${escapeHtml(p.hypothesis)}` : ''}<br>
-                                ${escapeHtml(proposalSummaryText(row) || 'No structured summary provided.')}
-                                ${p.explanation ? `<br>${escapeHtml(p.explanation)}` : ''}
-                                ${p.validationNotes ? `<br>Notes: ${escapeHtml(p.validationNotes)}` : ''}
-                                ${p.approvedAt ? `<br>Approved: ${escapeHtml(p.approvedAt)}` : ''}
-                            </div>
-                            <div class="v1-trade-btns" style="margin-top:8px">
-                                <button onclick="reviewBranchProposal(${JSON.stringify(String(p.rowId))}, 'approved')" class="btn-primary" style="flex:1;padding:7px 10px;font-size:11px;${reviewLocked ? 'opacity:.55;pointer-events:none' : ''}" ${reviewLocked ? 'disabled' : ''}>✅ Approve Live</button>
-                                <button onclick="reviewBranchProposal(${JSON.stringify(String(p.rowId))}, 'rejected')" class="btn-paper" style="flex:1;padding:7px 10px;font-size:11px">${reviewLocked ? '⏸ Deactivate' : '🛑 Reject'}</button>
-                            </div>
-                        </div>
-                    `;
-                }).join('') : `<div class="empty-state">${String(evaluatorJob?.status || '').toLowerCase() === 'completed' ? 'Job completed. No proposals returned.' : 'No evaluator proposals loaded yet'}</div>`}
-            </div>
-        </section>
-    `;
-
-    html += b510X1StatusHtml(readNativeJson('getPaperBuyingResearchStatus', { status: 'UNAVAILABLE' }), escapeHtml);
-
-    html += `
-        <section class="section">
-            <h2>🗂 Recent ML Decisions</h2>
-            ${recent.length ? recent.map(row => {
-                const rowAction = row.action || row.recommendation_action || row.verdict_action || '--';
-                const rowStrategy = row.strategy || row.recommendation_strategy || '--';
-                const rowOutcome = row.outcome || row.result || row.label_quality || '--';
-                const rowTs = row.created_at || row.updated_at || row.poll_ts || '--';
-                const rowIndex = normalizeDecisionIndex(row);
-                const rowMode = normalizeDecisionMode(row);
-                const rowLane = rowIndex !== 'UNK' && rowMode !== 'unknown' ? `${rowIndex} · ${rowMode}` : (rowIndex !== 'UNK' ? rowIndex : '--');
-                return `
-                    <div class="brain-card">
-                        <div class="brain-card-header">
-                            <span class="brain-icon">•</span>
-                            <span class="brain-label">${rowAction} · ${rowStrategy}</span>
-                            <span class="brain-strength">${rowOutcome}</span>
-                        </div>
-                        <div class="brain-detail">${escapeHtml(rowLane)} · ${escapeHtml(rowTs)}</div>
-                    </div>
-                `;
-            }).join('') : '<div class="empty-state">No ML decisions loaded yet</div>'}
-        </section>
-    `;
-
-    const pendingDisplays = Object.entries(STATE.mlDisplayStates || {})
-        .filter(([, snapshot]) => snapshot.state !== 'FRESH');
-    const displayNotice = pendingDisplays.length
-        ? '<div class="empty-state">ML data ' + pendingDisplays.map(([key, snapshot]) =>
-            escapeHtml(key + ' ' + String(snapshot.state || 'UNKNOWN').toLowerCase())).join(' · ') +
-            '. Available cached results are shown below.</div>'
-        : '';
-    el.innerHTML = displayNotice + html;
+    const e = escapeHtml;
+    const c = bnfPaperCardView();
+    const raw = readNativeJson('getBnfProjectionStatus', null);
+    const today = API.todayIST();
+    const st = raw?.session === today ? raw : null;
+    const artifacts = c?.inputs?.forecast_artifacts || {};
+    const bundles = artifacts.bundles || [];
+    const out = st?.outcomes;
+    const routing = readNativeValue('getNotificationTransportMode', '');
+    const routingText = String(routing).toLowerCase() === 'live' ? 'Alerts ON' : String(routing).toLowerCase() === 'shadow' ? 'Shadow only' : 'Unavailable';
+    el.innerHTML = `<section class="section"><h2>🧠 Active projection model</h2>
+        <div class="brain-card"><b>BNF premium projection · Paper only</b>
+        <div class="brain-detail">Artifact status: ${e(artifacts.status || 'Not available')}<br>
+        ${bundles.map(b => `${e(b.session_date)}${b.session_date !== today ? ' · reused bundle' : ' · current session'} · SHA ${e(String(b.payload_sha256 || '').slice(0,12))}<br>Training cutoff ${bnfIst(b.training_cutoff_ms)}`).join('<br>') || 'No verified bundle reported'}<br>Horizon coverage: ${e(String((artifacts.own || []).length))} current · ${e(String((artifacts.reused || []).length))} reused<br>
+        Clock: ${c?.forecast_clock_authorization ? 'Research clock (see limitations)' : 'Not reported'}<br>Calibration: not established · Retraining / activation: not run by this screen</div></div></section>
+        <section class="section"><h2>📋 Today's decision review</h2><div class="brain-card">
+        ${st ? `<div class="brain-detail">As of ${bnfIst(st.as_of_ms)}<br>Retained poll records: ${e(String(st.retained_poll_count))} · Journal ${e(st.journal_status)} · Latest save ${e(st.evidence_status)}<br>
+        States: ${e(bnfCountSummary(st.states))}<br>Poll duration: ${bnfNumber(st.poll_duration_ms?.min / 1000)}–${bnfNumber(st.poll_duration_ms?.max / 1000)} s<br>
+        Native pricing: ${e(st.native_pricing?.status || 'Not recorded')}<br>Retained entry requests: ${e(String(st.retained_admission_requests))} · ${e(bnfCountSummary(st.request_states))}<br>Refusals: ${e(bnfCountSummary(st.request_reasons))}</div>` : `<p>${raw ? 'Saved status belongs to another session.' : 'Projection status has not been recorded by this build yet.'} Counts are unavailable.</p>`}
+        </div>${bnfEvaluationHtml(c, st?.latest_counts)}</section>
+        <section class="section"><h2>🌙 Evening evaluation</h2><div class="brain-card"><b>Actual Paper outcomes</b>
+        <div class="brain-detail">${out && /^READ/.test(out.status) ? `Plan store ${e(out.status)} · resolved closes ${out.resolved} · unresolved / provisional ${out.unresolved}` : 'No current-session outcome snapshot available' + (out?.status ? ' · ' + e(out.status) : '')}<br>
+        Multi-day plans count once when their close is confirmed. Open and provisional positions remain unresolved.</div></div>
+        <div class="brain-card"><b>Forecast accuracy</b><div class="brain-detail">Matured forecast calibration: implementation pending.<br>Multi-day horizons need their future observations. A completed evening review does not establish retraining or profitability.</div></div></section>
+        <details class="section"><summary>📖 Decision journal</summary>${(st?.recent_decisions || []).map(r => `<div class="brain-detail">${bnfIst(r.as_of_ms)} · ${e(r.state)} · ${e(r.decision_id)}</div>`).join('') || 'No retained current-session records'}</details>
+        <details class="section"><summary>Model limitations</summary><p>Post-15:30 projection support is incomplete. Calendar and fee coverage beyond 2026 requires review. Available expiry and horizon coverage depend on verified artifacts. ${e(c?.forecast_clock_authorization || '')} Calibration and out-of-sample validation remain open.</p></details>
+        ${bnfConnectionsHtml()}
+        <details class="section"><summary>🔔 Notification routing</summary><div class="brain-detail">Changes alert delivery, not Paper admission. Current: ${e(routingText)}</div><button class="btn-paper" onclick="setNotificationTransportModeFromUI('live')">Alerts ON</button><button class="btn-paper" onclick="setNotificationTransportModeFromUI('shadow')">Shadow only</button></details>
+        <div class="brain-detail">Historical research exports and diagnostic logs are available on Logs.</div>`;
 }
 
 function renderFooter(snapshot = null) {
@@ -11032,17 +9971,10 @@ function renderFooter(snapshot = null) {
     const watching = serviceStatus.running ? '🟢' : '⏹';
     const nativePolls = Number.isFinite(serviceStatus.polls) ? serviceStatus.polls : 0;
     const polls = Math.max(nativePolls, STATE.pollCount || 0);
-    const bi = bd || {};
-    const verdict = bi.verdict;
-    const liveWindow = isLiveRecommendationWindow(serviceStatus);
-    const freshness = brainFreshnessStatus(bi);
-    const brain = !liveWindow ? '🧠 closed' : (
-        !freshness.fresh ? `🧠 stale` : STATE.brainReady ?
-            (verdict?.action ? `🧠 ${verdict.action}${verdict.confidence ? ' ' + verdict.confidence + '%' : ''}` : '🧠 ready') :
-            (STATE.brainError ? '🧠✗' : '🧠…')
-    );
-    const riskAlert = freshness.fresh && (bi.risk || []).some(r => r.strength >= 4) ? ' ⚠️' : '';
-    el.textContent = `${watching} ${time} · ${brain}${riskAlert} · Polls: ${polls}`;
+    const c = bnfPaperCardView();
+    const state = bnfPaperDisplayState(c);
+    const age = c?.as_of_ms ? Math.max(0, (Date.now() - c.as_of_ms) / 60000) : null;
+    el.textContent = `${watching} ${time} · 🧠 ${state}${age !== null && age > 6 ? ' · saved ' + Math.floor(age) + 'm ago' : ''} · Polls: ${polls}`;
 }
 
 
@@ -11634,8 +10566,10 @@ function switchTab(tabName) {
     STATE.activeTab = tabName;
     b512NavGen++;                        // b512 R2: any newer navigation invalidates pending restore-scroll callbacks
     b512SaveUiState();
+    if (tabName === 'logs') window.LogViewer?.init();
+    else if (window.LogViewer?.state.mounted) window.LogViewer.unmount();
     if (tabName === 'ml' && typeof NativeBridge !== 'undefined' &&
-        typeof NativeBridge.getMLDisplaySnapshot === 'function') renderML();
+        (typeof NativeBridge.getBnfProjectionStatus === 'function' || typeof NativeBridge.getMLDisplaySnapshot === 'function')) renderML();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -12205,6 +11139,7 @@ document.addEventListener('visibilitychange', () => {
 });
 document.addEventListener('DOMContentLoaded', async () => {
     initStickyLayoutObserver();
+    startBnfValidityTimer();
     try {
         bindCriticalUiHandlers();
         console.info('[boot] tab handlers attached:', typeof document.querySelectorAll('.tab-btn')[0]?.onclick === 'function');
@@ -12536,4 +11471,153 @@ function initTheme(cloudConfig) {
         if (icon) icon.textContent = '🌙';
         document.querySelector('meta[name="theme-color"]').content = '#121218';
     }
+}
+
+// b560: display-only projections of the BNF authority; sandbox plumbing is retained.
+
+function bnfNumber(v, digits = 2) {
+    return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : '—';
+}
+function bnfIst(ms) {
+    return Number.isFinite(Number(ms)) && Number(ms) > 0 ? new Date(Number(ms)).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit', second:'2-digit'}) + ' IST' : 'Not available';
+}
+function bnfPaperDisplayState(c) {
+    if (!c) return 'WAITING_FOR_POLL';
+    if (['HOLD','EXIT','SETTLEMENT'].includes(c.state)) return c.state;
+    const r = c.last_request?.decision_id === c.decision_id ? c.last_request : null;
+    const tap = STATE.bnfPaperLastTap?.decision_id === c.decision_id ? STATE.bnfPaperLastTap : null;
+    const st = r?.status || tap?.status || c.admission?.status || '';
+    if (/^(REFUSED|REJECTED)/.test(st)) return 'ENTRY_REFUSED';
+    if (/^EXPIRED/.test(st)) return 'ENTRY_EXPIRED';
+    if (st === 'PENDING' || st === 'ADMISSION_PENDING') return 'ENTRY_PENDING';
+    if (c.state === 'ENTER' && Number.isFinite(c.admit_valid_until_ms) && Date.now() > c.admit_valid_until_ms) return 'ENTRY_EXPIRED';
+    return c.state || c.action || 'WAIT';
+}
+function bnfDecisionSummary(c) {
+    if (!c) return 'Waiting for the first completed projection poll.';
+    const st = bnfPaperDisplayState(c);
+    if (st === 'ENTRY_REFUSED') return 'Fresh entry checks refused this request. No position was created by this request. Waiting for the next qualifying poll.';
+    if (st === 'ENTRY_EXPIRED') return 'This entry has expired. Waiting for the next qualifying poll.';
+    if (st === 'ENTRY_PENDING') return 'Entry requested. Waiting for checks and server confirmation.';
+    if (['HOLD','EXIT','SETTLEMENT'].includes(st)) return c.state_reason || 'See Position for the managed Paper plan.';
+    if (st === 'ENTER') return c.thesis_text || 'A Paper opportunity passed the decision checks. Admission rechecks fresh prices.';
+    return c.binding_reason?.meaning || c.binding_reason?.text || c.binding_reason?.message || (c.why || []).join(' · ') || 'No suitable trade in the latest evaluation.';
+}
+function bnfEvaluationHtml(c, counts = null) {
+    const e = escapeHtml;
+    const ev = c?.evaluation || {};
+    const progress = counts?.poll_progress || {};
+    const horizons = progress.horizons || [];
+    return `<details class="section"><summary>🔎 Evaluation coverage</summary><div class="brain-detail">
+        State: ${e(ev.status || 'See latest recorded poll')} · Horizons complete: ${horizons.length ? horizons.filter(h => h.expected > 0 && h.completed === h.expected).length + '/' + horizons.length : 'Not recorded'} · Candidates: ${e(String(counts?.candidates ?? c?.candidates_evaluated ?? ev.candidates_evaluated ?? 'Not recorded'))}<br>
+        Poll time: ${counts?.elapsed_ms != null ? bnfNumber(counts.elapsed_ms / 1000) + ' s' : 'Not recorded'} · Native pricing: ${e(progress.native_pricing?.status || 'Not recorded')}<br>
+        ${horizons.length ? horizons.map(h => e(h.horizon.replace('sessions_', '') + (h.horizon.startsWith('sessions_') ? ' sessions' : '')) + ' · ' + e(String(h.completed)) + '/' + e(String(h.expected)) + ' candidates · ' + bnfNumber(h.through_last_ms / 1000) + 's').join('<br>') : 'Per-horizon counts unavailable in this display snapshot.'}</div></details>`;
+}
+function bnfPositionActive(p) {
+    return !/^ADMISSION_(REJECTED|EXPIRED)$/.test(p.status) && (p.status !== 'CLOSED' || !/^(CONFIRMED|VERIFIED)$/.test(String(p.close_confirmation || '')));
+}
+function bnfPositionCards(c) {
+    const e = escapeHtml;
+    if (!c || !Array.isArray(c.positions)) return '<div class="empty-state">Managed position data is not available yet.</div>';
+    if (c.evaluation?.status === 'SKIPPED_PENDING_RESTORE' && !c.positions.length) return '<div class="empty-state">Reading saved Paper positions; position availability is not confirmed yet.</div>';
+    const rows = c.positions.filter(p => !/^ADMISSION_(REJECTED|EXPIRED)$/.test(p.status));
+    if (!rows.length) return '<div class="empty-state">No managed BNF Paper positions</div>';
+    const active = rows.filter(bnfPositionActive), closed = rows.filter(p => !bnfPositionActive(p));
+    const renderRows = list => list.map(p => `<section class="section brain-card"><h2>${e(p.status === 'CLOSED' && p.close_confirmation === 'PENDING' ? 'Close awaiting confirmation' : p.status === 'CLOSED' && p.close_confirmation === 'CONFLICT' ? 'Close reconciliation conflict' : p.status)} · ${e(p.structure || 'BNF')}</h2>
+        <div class="brain-detail">${e(p.plan_id)} · expiry ${e(p.expiry)} · ${e(String(p.units ?? '—'))} units</div>
+        ${(p.legs || []).map(l => `<div>${e(l.side)} ${e(String(l.strike ?? ''))} ${e(l.option_type || '')} · entry ${bnfPaperPx(l.entry_px)} · <small>${e(l.instrument_key)}</small></div>`).join('')}
+        <p>Stop ${bnfPaperRupees(p.stop_rupees)} · Target ${bnfPaperRupees(p.target_rupees)}<br>Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Reserved ${bnfPaperRupees(p.reserved_capital_rupees)}</p>
+        <div class="brain-detail">${p.close ? `Recorded close net ${bnfPaperRupees(p.close.net_rupees)}` : `Last monitored net ${bnfPaperRupees(p.latest_monitor?.close_now_net_rupees)} · ${bnfIst(p.latest_monitor?.eval_ts_ms)}`}<br>
+        Last monitor action: ${e(p.latest_monitor?.result || 'Not available')}<br>Quote check: ${e(p.latest_monitor?.quote_issue || (p.latest_monitor ? 'Executable side checked at the time above' : 'Not available'))}<br>
+        ${e(p.state_note || '')}<br>Server admission: ${e(p.server_admission || 'Not confirmed')} · Close: ${e(p.close_confirmation || 'Not requested')}${p.server_conflict ? ' · CONFLICT' : ''}<br>
+        Hard exit: ${bnfIst(p.deadline_ms)}<br>Close now rechecks fresh executable quotes and fees.</div>
+        ${/^(OPEN|EXIT_PENDING)$/.test(p.status) ? `<button class="btn-paper" onclick="bnfPaperConfirmClose('${e(p.plan_id)}')">Check fresh quotes & close now</button>` : ''}
+        ${p.status === 'SETTLEMENT_PENDING' ? bnfSettlementForm(p.expiry) : ''}</section>`).join('');
+    return (active.length ? renderRows(active) : '<div class="empty-state">No active managed BNF Paper positions</div>') + (closed.length ? `<details><summary>Closed managed positions (${closed.length})</summary>${renderRows(closed)}</details>` : '');
+}
+function bnfSettlementForm(expiry) {
+    return `<div class="bnfp-settlement-form"><div class="brain-detail">Enter the official NSE final settlement value and source reference.</div><input data-settle-value class="input-field" type="number" placeholder="Official settlement value"><input data-settle-reference class="input-field" placeholder="NSE source reference"><button class="btn-paper" onclick="bnfPaperSubmitSettlement('${escapeHtml(expiry)}', this)">Record official value</button></div>`;
+}
+function bnfRefusalHtml(c) {
+    const e = escapeHtml;
+    const r = c.last_request?.decision_id === c.decision_id ? c.last_request : c.admission || {};
+    const d = r.detail || {};
+    const requested = !!(c.last_request?.decision_id === c.decision_id || STATE.bnfPaperLastTap?.decision_id === c.decision_id);
+    if (!requested && bnfPaperDisplayState(c) === 'ENTRY_EXPIRED') return '<h2>ENTRY EXPIRED</h2><p>This opportunity expired before an entry was requested. Waiting for the next qualifying poll.</p>';
+    return `<h2>${bnfPaperDisplayState(c) === 'ENTRY_EXPIRED' ? 'ENTRY EXPIRED' : 'ENTRY REFUSED'}</h2>
+        <p>${e(bnfReasonText(r.reason || c.state_reason || 'Entry validity elapsed'))}</p>${(d.refusal_codes || []).map(code => `<div>${e(bnfReasonText(code))}</div>`).join('')}<details class="brain-detail"><summary>Check details</summary>${e(r.reason || c.state_reason || '')}</details>
+        ${(d.legs || []).map(l => `<div>${e(l.instrument_key)} · ${e(l.side)}<br>Decision price ${bnfPaperPx(l.decision_entry_px)} → fresh price ${bnfPaperPx(l.fresh_entry_px)}</div>`).join('')}
+        ${d.extra_entry_cost_rupees != null ? `<p>Extra entry cost ${bnfPaperRupees(d.extra_entry_cost_rupees)}<br>Decision LCB ${bnfPaperRupees(c.projection?.managed_policy?.lcb_rupees)} → recalculated LCB ${bnfPaperRupees(d.recalculated_lcb_rupees)}</p>` : ''}
+        <div class="brain-detail">No position was created by this request. Waiting for the next qualifying poll.</div>`;
+}
+function bnfConnectionsHtml() {
+    const e = escapeHtml;
+    const infra = readNativeJson('getExecutionInfraStatus', {});
+    const proxy = readNativeValue('getOrderProxyUrl', '');
+    return `<details class="section" id="bnf-connections"><summary>🔗 Connections & sandbox</summary>
+        <p>Upstox sandbox and HTTPS relay / static IP connection settings are retained.</p>
+        <div class="brain-detail">Sandbox: ${infra.error || typeof infra.sandboxEnabled !== 'boolean' ? 'Not reported' : infra.sandboxEnabled ? 'ON' : 'OFF'} · Sandbox token: ${infra.error || typeof infra.sandboxTokenReady !== 'boolean' ? 'Not reported' : infra.sandboxTokenReady ? 'Saved' : 'Not available'}<br>
+        Relay: ${infra.error || typeof infra.proxyConfigured !== 'boolean' ? 'Status unavailable' : infra.proxyConfigured ? 'Configured' : 'Not configured'} · Connection verification: ${e(infra.liveCapability || 'Unverified')}<br>BNF recommendations remain Paper only · Real execution disabled</div>
+        <div class="v1-trade-btns"><button class="btn-paper" onclick="setExecutionSandboxFromUI(true)">Sandbox ON</button><button class="btn-paper" onclick="setExecutionSandboxFromUI(false)">Sandbox OFF</button></div>
+        <label for="execution-proxy-url">Saved HTTPS relay / Hostinger URL</label><input id="execution-proxy-url" class="input-field" value="${e(String(proxy))}" placeholder="https://your-relay-host:8443">
+        <button class="btn-paper" onclick="saveOrderProxyUrlFromUI()">Save relay URL</button></details>`;
+}
+function bnfCloudStatusText(s) {
+    const checkpoint = s.revision > 0 ? `Last confirmed checkpoint: rev ${s.revision} · ${s.verified_at || 'time unavailable'}` : 'No confirmed cloud checkpoint';
+    const pending = s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint verified' : `Current state: ${s.state || 'Unknown'} · newer data may remain on this phone`;
+    return `${checkpoint} · ${pending}${s.last_error ? ' · Error: ' + s.last_error : ''}`;
+}
+
+function bnfBreadthLabel(breadth) {
+    const rows = Array.isArray(breadth.results) ? breadth.results : [];
+    return `BNF (${breadth.considered ?? rows.length}/${breadth.universeCount ?? rows.length} quoted constituents · ${bnfNumber(breadth.coverageWeight == null ? null : breadth.coverageWeight * 100, 1)}% weight covered)${breadth.weights_as_of ? ' · weights ' + breadth.weights_as_of : ''}`;
+}
+
+function bnfLogsDetailsHtml() {
+    const e = escapeHtml;
+    const b = nativeBridge();
+    let cloud = {};
+    try { cloud = b?.cloudStatus ? JSON.parse(b.cloudStatus()) : {}; } catch (_) {}
+    const p = readNativeJson('getBnfProjectionStatus', null);
+    return `<details class="section"><summary>☁️ Data & recovery</summary><p>${e(bnfCloudStatusText(cloud))}</p><div class="brain-detail">Evidence recording: ${e(p?.evidence_status || 'Not recorded')} · snapshot ${bnfIst(p?.as_of_ms)}<br>Pending rows remain durable on this phone until confirmed.</div></details>
+        <details class="section"><summary>Source & build details</summary><div class="brain-detail">PWA ${e(M0_PWA_IDENTITY.version)} · b${M0_PWA_IDENTITY.build} · app.js v${M0_PWA_IDENTITY.app_js_v}<br>Bundle ${(p?.artifacts?.bundles || []).map(x => e(x.session_date + ' · ' + x.payload_sha256)).join('<br>') || 'Not reported'}<br>Native identity is shown in the candidate app header and exported log diagnostics.</div></details>
+        <details class="section"><summary>📁 Archived research exports</summary><div class="brain-detail">Historical research only. These records do not control the BNF projection.</div><button class="btn-paper" onclick="exportX1ResearchJournal()">Export X1 research journal</button><button class="btn-paper" onclick="exportDailyReview()">Export daily review</button><button class="btn-paper" onclick="m0ExportResearch()">Export captured research evidence</button></details>`;
+}
+function bnfOpenLogEvidence() {
+    const drawer = document.getElementById('bnf-evidence-drawer');
+    if (drawer) drawer.open = !drawer.open;
+    renderSessionEvidence();
+}
+
+function startBnfValidityTimer() {
+    if (window.bnfValidityTimer) return;
+    window.bnfValidityTimer = setInterval(() => {
+        if (document.visibilityState !== 'visible' || STATE.activeTab !== 'strategies') return;
+        const node = document.getElementById('bnf-validity-countdown');
+        if (!node) return;
+        const deadline = Number(node.dataset.validUntil);
+        const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        node.textContent = `Valid until ${bnfIst(deadline)} · remaining ${left}s`;
+        if (!left && document.getElementById('bnf-paper-card')?.dataset.bnfState === 'ENTER') {
+            renderBnfPaperCard(); renderFooter(); renderMarket();
+        }
+    }, 1000);
+}
+
+function bnfCloudBadgeText(s) {
+    const revision = s.revision > 0 ? `rev ${s.revision}` : 'no confirmed checkpoint';
+    const current = s.state === 'VERIFIED_CHECKPOINT' ? 'verified' :
+        s.state === 'LOCAL_CHANGES_PENDING_UPLOAD' ? 'new local changes awaiting backup' : s.state || 'status unavailable';
+    return `☁️ ${revision} · ${current}${s.last_error ? ' · ' + s.last_error : ''}`;
+}
+
+function bnfReasonText(code) {
+    const s = String(code || 'No detail recorded');
+    if (s.includes('LCB_NOT_POSITIVE')) return 'The lower confidence bound after costs is not positive at the checked price.';
+    if (s.includes('WORK_BUDGET_EXCEEDED')) return 'Pricing did not finish within the work budget. This poll cannot recommend an entry.';
+    if (s.includes('MARGIN_EVIDENCE')) return 'A fresh broker margin quote is needed for this spread.';
+    if (s.includes('TARGET_STOP_UNSUPPORTED')) return 'The refreshed forecast does not support this stop and target.';
+    if (s.includes('POSITION_OPEN_STOP_TARGET_AND_THESIS_MONITORED')) return 'Position open; stop, target and thesis exits are monitored.';
+    if (s.startsWith('DECISION_') || s.startsWith('EXPIRED')) return 'This recommendation expired or changed before entry checks completed.';
+    return s.replace(/_/g, ' ');
 }

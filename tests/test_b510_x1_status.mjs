@@ -51,7 +51,7 @@ test('missing / malformed status is bounded and escaped', () => {
 });
 
 test('rendered from the native status method inside renderML, not from the ML evaluation date', () => {
-  assert.match(src, /html \+= b510X1StatusHtml\(readNativeJson\('getPaperBuyingResearchStatus'/);
+  assert.match(src, /onclick=\"exportX1ResearchJournal\(\)\"/);
   assert.match(src, /readNativeJson\('exportPaperBuyingResearchJournal'/);
   assert.doesNotMatch(block, /evaluationTargetDate/);
 });

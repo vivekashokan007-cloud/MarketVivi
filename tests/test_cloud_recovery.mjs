@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const text=fs.readFileSync(new URL('../app.js',import.meta.url),'utf8');
-const code=text.slice(text.indexOf('/* CLOUD_RECOVERY_BEGIN'),text.indexOf('/* CLOUD_RECOVERY_END */'));
+const hs=text.indexOf('function bnfCloudBadgeText(');
+const helper=text.slice(hs,text.indexOf('\n}\n',hs)+3);
+const code=helper+text.slice(text.indexOf('/* CLOUD_RECOVERY_BEGIN'),text.indexOf('/* CLOUD_RECOVERY_END */'));
 function boot(initial, recovered) {
  class Storage {
    get length(){return Object.keys(this).length;}

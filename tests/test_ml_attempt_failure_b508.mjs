@@ -21,8 +21,8 @@ test('running and genuinely pending attempts are not fabricated failures', () =>
     assert.equal(state.failed, false); assert.equal(state.retryable, false);
   }
 });
-test('failure state is wired into the ML renderer and retains native retry advice', () => {
+test('current projection evidence failures are displayed separately from old teacher retries', () => {
   assert.equal(context.mlEvaluationAttemptState({ evaluationPhase: 'INCOMPLETE_IDENTITY', evaluationRetryable: true }).retryable, true);
-  assert.match(source, /const evaluationAttempt = mlEvaluationAttemptState\(service\)/);
-  assert.match(source, /evaluationAttempt\.failed \? evaluationAttempt\.phase/);
+  assert.match(source, /Latest save \$\{e\(st.evidence_status\)\}/);
+  assert.match(source, /Matured forecast calibration: implementation pending/);
 });
