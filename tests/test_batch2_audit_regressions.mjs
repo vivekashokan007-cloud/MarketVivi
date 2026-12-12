@@ -119,7 +119,7 @@ test('settlement remains pending until native acknowledges the write and ignores
     const context = vm.createContext({
         STATE: {}, nativeBridge: () => ({ getBnfPaperSettlementResult() {} }),
         confirm: () => true, alert: text => alerts.push(text), setTimeout: f => pending.push(f),
-        renderBnfPaperCard() {}, bnfRefreshPositionStatus() {},
+        renderBnfPaperCard() {}, bnfRefreshPositionStatus() {}, document: { querySelectorAll: () => [] },
     });
     let queued = 0;
     context.readNativeJson = name => {
@@ -137,4 +137,34 @@ test('settlement remains pending until native acknowledges the write and ignores
     pending.shift()();
     assert.equal(button.disabled, false);
     assert.match(alerts[0], /recorded/);
+});
+
+
+test('settlement timeout unlocks a replacement button without touching another expiry or clearing inputs', () => {
+    const replacement = { disabled: true };
+    const unrelated = { disabled: true };
+    const forms = [replacement, unrelated].map((button, i) => ({
+        dataset: { settlementExpiry: ['2026-12-29', '2027-01-26'][i] },
+        querySelector: () => button
+    }));
+    const alerts = [];
+    const context = vm.createContext({
+        STATE: { bnfSettlementInFlight: { '2026-12-29': true, '2027-01-26': true } },
+        readNativeJson: () => ({ queued: true }), alert: value => alerts.push(value),
+        document: { querySelectorAll: () => forms },
+    });
+    vm.runInContext(fn('bnfPaperFollowSettlement'), context);
+    context.bnfPaperFollowSettlement('2026-12-29', { disabled: true }, 40);
+    assert.equal(replacement.disabled, false);
+    assert.equal(unrelated.disabled, true);
+    assert.equal(context.STATE.bnfSettlementInFlight['2026-12-29'], undefined);
+    assert.match(alerts[0], /unconfirmed/);
+});
+
+test('pending confirmation and retry stay visible with the entry form collapsed', () => {
+    const context = vm.createContext({ escapeHtml: s => s, STATE: {} });
+    vm.runInContext(fn('manualPaperFormHtml'), context);
+    const html = context.manualPaperFormHtml();
+    assert.ok(html.indexOf('id="mt-pending"') >= 0);
+    assert.ok(html.indexOf('Check or retry this entry') < html.indexOf('<details'));
 });

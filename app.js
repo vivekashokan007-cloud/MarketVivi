@@ -1566,7 +1566,7 @@ const DB = {
             if (error && ['PGRST204', '42703', '42P10'].includes(error.code)) return { unavailable: true };
             if (error && /^(22|23|42501)/.test(error.code || '')) {
                 const known = await this.readManualEntry(uid);
-                return known.row ? known : { rejected: error.code };
+                return known.row ? known : { rejected: error.code, absent: known.absent === true };
             }
             return await this.readManualEntry(uid);
         } catch (_) {
@@ -1578,6 +1578,7 @@ const DB = {
             const { data, error } = await this.supabase.from('trades_v2').select('id,status,paper')
                 .eq('manual_entry_uid', uid).maybeSingle();
             if (!error && data?.paper === true && data.id != null) return { row: data };
+            if (!error && data === null) return { absent: true };
         } catch (_) { /* The cloud result remains unknown. */ }
         return {};
     },
@@ -3711,10 +3712,17 @@ async function rescanStrategies() {
 const PAPER_TRADE_LIMIT_PER_INDEX = 5;
 
 function paperTradeCapacity(indexKey) {
-    const paperCount = currentOpenTrades().filter(t => (
+    const openTrades = currentOpenTrades();
+    let paperCount = openTrades.filter(t => (
         (t.paper === true || String(t.execution_mode || '').toLowerCase() === 'paper')
         && String(t.index_key || '').toUpperCase() === String(indexKey || '').toUpperCase()
     )).length;
+    const pending = pendingManualEntry()?.trade;
+    const uid = pending?.entry_snapshot?.manual_entry_uid;
+    if (uid && pending.index_key === String(indexKey || '').toUpperCase() &&
+        !openTrades.some(t => parsedObject(t.entry_snapshot).manual_entry_uid === uid || t.manual_entry_uid === uid)) {
+        paperCount++;
+    }
     return {
         count: paperCount,
         limit: PAPER_TRADE_LIMIT_PER_INDEX,
@@ -5073,13 +5081,24 @@ async function resolveManualPaperKeys(chain, expiry, legs) {
 const MANUAL_ENTRY_PENDING_KEY = 'manual_paper_entry_pending_v1';
 
 function pendingManualEntry() {
-    const raw = localStorage.getItem(MANUAL_ENTRY_PENDING_KEY);
-    return raw ? JSON.parse(raw) : null;
+    try {
+        const raw = localStorage.getItem(MANUAL_ENTRY_PENDING_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+        return null;
+    }
 }
 
 function showManualEntryPending(pending) {
     const el = document.getElementById('mt-pending');
-    if (el) el.hidden = !pending;
+    if (!el) return;
+    el.hidden = !pending;
+    const contract = document.getElementById('mt-pending-contract');
+    const trade = pending ? pendingManualEntry()?.trade : null;
+    if (contract) {
+        const sell = trade?.sell_strike ? ` / ${trade.sell_strike} ${trade.sell_type}` : '';
+        contract.textContent = trade ? ` ${trade.expiry} · ${trade.buy_strike} ${trade.buy_type}${sell}.` : '';
+    }
 }
 
 function clearManualPaperFills() {
@@ -5093,7 +5112,15 @@ async function finishManualEntry(pending, retry = false) {
     const trade = pending.trade;
     const uid = trade.entry_snapshot.manual_entry_uid;
     const result = retry ? await DB.saveManualEntry(trade) : await DB.readManualEntry(uid);
-    if (result.row) {
+    if (result.rejected && result.absent) {
+        localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+        showManualEntryPending(false);
+        throw Error('Supabase rejected this entry (' + result.rejected + ') and confirmed no row for it. You can submit a corrected entry.');
+    }
+    if (result.rejected || result.unavailable) {
+        throw Error('Supabase could not confirm the earlier save. Its original entry was kept for reconciliation.');
+    }
+    if (result.row && ['OPEN', 'CLOSED'].includes(result.row.status)) {
         trade.id = result.row.id;
         // A received close or a local close marker must never reopen the trade.
         if (result.row.status === 'OPEN') {
@@ -5118,7 +5145,6 @@ async function resolvePendingManualEntry(retry = false) {
         // Automatic recovery performs readback only. Explicit retries reuse the same immutable entry.
         const saved = await finishManualEntry(pending, retry);
         if (saved) {
-            clearManualPaperFills();
             if (!readNativeJson('getServiceStatus', {}).running) startWatchLoop();
             renderAll();
         }
@@ -5134,10 +5160,8 @@ async function logManualTrade() {
     STATE.manualPaperSaving = true;
     const value = id => (document.getElementById(id)?.value || '').trim();
     try {
-        if (pendingManualEntry()) {
-            showManualEntryPending(true);
-            throw Error('An earlier Paper entry is awaiting cloud confirmation. Use Check or retry for that entry.');
-        }
+        const pendingTrade = pendingManualEntry()?.trade;
+        if (pendingTrade) showManualEntryPending(true);
         const chain = readNativeJson('getBnfChain', {});
         const expiry = value('mt-expiry');
         const lots = Number(value('mt-lots'));
@@ -5162,7 +5186,15 @@ async function logManualTrade() {
         const previousClose = readVixPreviousCloseAttribution(poll?.vix);
         Object.assign(trade.entry_snapshot, previousClose);
         if (!canPaperTrade('BNF')) throw Error('Paper trade limit reached for BNF (max ' + paperTradeCapacity('BNF').limit + '). Close one first.');
-        if (navigator.onLine === false || !DB.supabase) {
+        if (pendingTrade && pendingTrade.expiry === expiry &&
+            pendingTrade.buy_instrument_key === buyKey &&
+            (pendingTrade.sell_instrument_key || null) === (sellKey || null)) {
+            throw Error('This contract or spread has a pending entry. Use Check or retry for the original save.');
+        }
+        const deviceOnly = navigator.onLine === false || !DB.supabase;
+        if (pendingTrade && !deviceOnly &&
+            !confirm('An earlier cloud entry is still pending. Save this different Paper position on this device only?')) return;
+        if (deviceOnly || pendingTrade) {
             if (!saveOfflinePaperEntry(trade)) return;
         } else {
             const uuid = crypto.getRandomValues(new Uint8Array(16));
@@ -5196,7 +5228,7 @@ async function logManualTrade() {
                 showManualEntryPending(!!pendingManualEntry());
             }
         }
-        if (!pendingManualEntry()) clearManualPaperFills();
+        clearManualPaperFills();
         if (!readNativeJson('getServiceStatus', {}).running) startWatchLoop();
     } catch (error) { alert('Paper trade was not logged: ' + (error.message || String(error))); }
     finally { STATE.manualPaperSaving = false; }
@@ -5845,6 +5877,15 @@ function bnfPaperFollowSettlement(expiry, button, tries = 0) {
     };
     const message = messages[res.status] || ('Settlement recording unconfirmed. ' + (res.reason || 'Check again shortly.'));
     STATE.bnfPaperLastTap = { decision_id: '', status: message, reason: null };
+    // A poll may have replaced the original button while the request was running.
+    for (const form of document.querySelectorAll('.bnfp-settlement-form[data-settlement-expiry]')) {
+        if (form.dataset.settlementExpiry !== expiry) continue;
+        const liveButton = form.querySelector('button');
+        if (liveButton) {
+            liveButton.disabled = false;
+            liveButton.textContent = 'Record official value';
+        }
+    }
     if (messages[res.status]) {
         renderBnfPaperCard();
         bnfRefreshPositionStatus();
@@ -6468,7 +6509,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1427 };
+const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1428 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -9826,6 +9867,9 @@ function renderPosition(snapshot = null) {
 function manualPaperFormHtml() {
     // ═══ MANUAL TRADE FORM — collapsible ═══
     return `
+    <div id="mt-pending" hidden role="status">Cloud confirmation pending<span id="mt-pending-contract"></span>
+        <button class="btn-paper" onclick="resolvePendingManualEntry(true)">Check or retry this entry</button>
+    </div>
     <details style="margin-top:12px">
         <summary class="env-section-title" style="cursor:pointer;user-select:none;">📝 Log Manual Trade ▸</summary>
         <div class="input-grid">
@@ -9877,9 +9921,6 @@ function manualPaperFormHtml() {
         </div>
         <div class="brain-detail">Records your Paper fill and exit levels. The app verifies the contract and dated lot. Exit alerts use verified executable quotes. You control when to close.</div>
         <button class="btn-primary" onclick="logManualTrade()" style="margin-top:8px">📌 Log Trade</button>
-        <div id="mt-pending" hidden>Cloud confirmation pending.
-            <button class="btn-paper" onclick="resolvePendingManualEntry(true)">Check or retry this entry</button>
-        </div>
     </details>`;
 
 }
@@ -10390,7 +10431,10 @@ async function loadOpenTrade() {
     // Codex R3-lite: a boot-time READ of the native list is not an edit, so it is never published back (the old whole-list write
     // here could delete a position recovered natively after this read and leave a close marker behind). Rows from another source
     // are offered as explicit entries; native refuses any id it closed.
-    if (source === 'db') STATE.openTrades.forEach(t => publishOpenTradeCommand('upsert', t));
+    if (source === 'db') {
+        STATE.openTrades.forEach(t => publishOpenTradeCommand('upsert', t));
+        adoptNativeOpenTrades('boot');
+    }
 }
 
 function requestNotificationPermission() {
@@ -11721,7 +11765,7 @@ function bnfPositionCards(c) {
 }
 function bnfSettlementForm(expiry) {
     const disabled = STATE.bnfSettlementInFlight?.[expiry] ? ' disabled' : '';
-    return `<div class="bnfp-settlement-form"><div class="brain-detail">Enter the official NSE final settlement value and source reference.</div><input data-settle-value class="input-field" type="number" placeholder="Official settlement value"><input data-settle-reference class="input-field" placeholder="NSE source reference"><button class="btn-paper"${disabled} onclick="bnfPaperSubmitSettlement('${escapeHtml(expiry)}', this)">Record official value</button></div>`;
+    return `<div class="bnfp-settlement-form" data-settlement-expiry="${escapeHtml(expiry)}"><div class="brain-detail">Enter the official NSE final settlement value and source reference.</div><input data-settle-value class="input-field" type="number" placeholder="Official settlement value"><input data-settle-reference class="input-field" placeholder="NSE source reference"><button class="btn-paper"${disabled} onclick="bnfPaperSubmitSettlement('${escapeHtml(expiry)}', this)">Record official value</button></div>`;
 }
 function bnfRefusalHtml(c) {
     const e = escapeHtml;

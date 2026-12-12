@@ -359,10 +359,13 @@ test('an older native build without the commands: explicit entry/close fall back
 });
 
 test('boot offers rows from a non-native source as explicit entries (native refuses closed ids), never as a whole-list write', async () => {
-  const n = makeNative(); n.markers.add('closed'); n.cloudState = 'LOCAL';
+  const n = makeNative(); n.upsert(JSON.stringify(T('paper-local-1', { local_only: true })), false);
+  n.calls.length = 0; n.markers.add('closed'); n.cloudState = 'LOCAL';
   const p = loadPwa(n, { db: { getOpenTrades: async () => [T('k1'), T('closed')] } });
   await p.run('loadOpenTrade()');
-  assert.deepEqual(ids(n.list), ['k1']); assert.equal(n.calls.includes('setOpenTrades'), false);
+  assert.deepEqual(ids(n.list), ['paper-local-1', 'k1']);
+  assert.deepEqual(ids(p.STATE.openTrades), ['paper-local-1', 'k1']);
+  assert.equal(n.calls.includes('setOpenTrades'), false);
   assert.deepEqual(n.calls.filter(c => c === 'openTradeUpsert').length, 2);
 });
 
