@@ -117,3 +117,17 @@ test('restart reconciles the original UID by reading only and leaves a separate 
     assert.equal(h.store.size, 0);
     assert.equal(h.fieldsById['mt-buy'].value, '64050');
 });
+
+test('a pending entry reserves capacity until its UID is present in native positions', () => {
+    const uid = 'pending-uid';
+    let rows = [{ id: 1, paper: true, index_key: 'BNF', local_only: true }];
+    const context = vm.createContext({
+        PAPER_TRADE_LIMIT_PER_INDEX: 2, currentOpenTrades: () => rows,
+        pendingManualEntry: () => ({ trade: { index_key: 'BNF', entry_snapshot: { manual_entry_uid: uid } } }),
+    });
+    vm.runInContext(fn('parsedObject') + fn('paperTradeCapacity'), context);
+    assert.equal(context.paperTradeCapacity('BNF').count, 2);
+    assert.equal(context.paperTradeCapacity('BNF').available, false);
+    rows = [{ id: 2, paper: true, index_key: 'BNF', entry_snapshot: JSON.stringify({ manual_entry_uid: uid }) }];
+    assert.equal(context.paperTradeCapacity('BNF').count, 1);
+});

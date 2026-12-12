@@ -162,7 +162,7 @@ test('settlement timeout unlocks a replacement button without touching another e
 });
 
 test('pending confirmation and retry stay visible with the entry form collapsed', () => {
-    const context = vm.createContext({ escapeHtml: s => s, STATE: {} });
+    const context = vm.createContext({ escapeHtml: s => s, STATE: {}, readNativeJson: (_, fallback) => fallback });
     vm.runInContext(fn('manualPaperFormHtml'), context);
     const html = context.manualPaperFormHtml();
     assert.ok(html.indexOf('id="mt-pending"') >= 0);
