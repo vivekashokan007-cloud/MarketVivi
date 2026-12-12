@@ -64,6 +64,19 @@ test('saving before restore is a no-op, then tab and scroll are recorded', () =>
   assert.deepEqual(Object.keys(saved).sort(), ['date', 'scroll', 'tab', 'ts', 'v']);  // navigation state only
 });
 
+test('unchanged navigation does not rewrite until its periodic freshness refresh', () => {
+  const now = Date.parse('2026-10-21T05:00:00Z');
+  const stored = JSON.stringify({ v: 1, tab: 'market', scroll: { market: 20 }, ts: now - 1000, date: '2026-10-21' });
+  const { run, store } = sandbox({ stored, now, scrollY: 20 });
+  run(`b512RestoreUiState(${JSON.stringify(TABS)})`);
+  run('b512SaveUiState()');
+  assert.equal(store.get('mr_ui_state_v1'), stored);
+  const older = JSON.stringify({ v: 1, tab: 'market', scroll: { market: 20 }, ts: now - 16 * 60_000, date: '2026-10-21' });
+  store.set('mr_ui_state_v1', older);
+  run('b512SaveUiState()');
+  assert.equal(JSON.parse(store.get('mr_ui_state_v1')).ts, now);
+});
+
 test('boot wiring: restored tab wins, open-trades default otherwise; no action replay', () => {
   const boot = app.slice(app.indexOf("document.addEventListener('DOMContentLoaded'"));
   // b515: the restore moved BEFORE the first network await; the open-trades default still only applies without a
