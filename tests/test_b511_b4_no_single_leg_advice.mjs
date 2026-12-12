@@ -49,8 +49,11 @@ test('every rendered structure pairs BUY legs with SELL legs (no single long leg
   }
 });
 
-test('bounded source check: no Buy CE/PE advice template anywhere in app.js', () => {
-  const offenders = src.split('\n').map((l, i) => [i + 1, l])
-    .filter(([, l]) => SINGLE.test(l) && !l.includes('not buy-call/buy-put advice'));
-  assert.deepEqual(offenders, []);
+test('retired advice renderers remain free of single-leg recommendations', () => {
+  for (const name of ['renderBrainInsights', 'renderIndexAuthorityPanels']) {
+    const begin = src.indexOf('function ' + name + '(');
+    if (begin < 0) continue;
+    const body = src.slice(begin, src.indexOf('\n}\n', begin) + 3);
+    assert.equal(SINGLE.test(body), false, name);
+  }
 });

@@ -142,7 +142,7 @@ function loadPwa(native, { state = {}, db = {} } = {}) {
   vm.createContext(ctx);
   const code = [fn('nativeBridge'), fn('safeParseNB'), fn('readNativeJson'), fn('readNativeValue'), fn('mergeGrossPeak'), fn('mergeGrossTrough'),
     fn('currentOpenTrades'), fn('findOpenTradeById'), fn('ev12NativeOpenIds'), fn('ev12InstallOpen'), fn('openPositionsEmptyHtml'),
-    protocolRegion, fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
+    protocolRegion, fn('manualPaperContractKey'), fn('buildManualPaperTrade'), fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
   vm.runInContext(code, ctx);
   vm.runInContext(resumeSrc, ctx);
   return { ctx, base, native, logs, warns, bridge, resume: () => base.__resume(), STATE: base.STATE, run: (c) => vm.runInContext(c, ctx) };
@@ -375,12 +375,13 @@ test('actual manual Paper entry only reports saved after an offline native ackno
   const makeView=()=>{
     const alerts=[], sounds=[];
     const p=loadPwa(n,{state:{bnfExpiry:'2026-12-29',tradeMode:'intraday'},db:{insertTrade:async()=>null}});
-    const entries={'mt-type':'BEAR_PUT','mt-index':'BNF','mt-sell':'45000','mt-buy':'45100','mt-sell-ltp':'95','mt-buy-ltp':'110'};
+    const entries={'mt-type':'BEAR_PUT','mt-index':'BNF','mt-sell':'45000','mt-buy':'45100','mt-sell-ltp':'95','mt-buy-ltp':'110','mt-lots':'1','mt-stop':'10','mt-target':'30','mt-reason':'Owner test','mt-buy-key':'NSE_FO|1','mt-sell-key':'NSE_FO|2'};
     p.base.document.getElementById=k=>k==='mt-paper'?{checked:true}:entries[k]?{value:entries[k]}:null;
     Object.assign(p.base,{alert:x=>alerts.push(x),playSound:x=>sounds.push(x),switchTab:()=>{},
       C:{CREDIT_TYPES:[],BNF_LOT:30},bd:{},API:{minutesSinceOpen:()=>20},bnfNewEntryAllowed:()=>true,
       canPaperTrade:()=>true,parseFloat,readValidatedMorningFiiDii:()=>({}),readVixPreviousCloseAttribution:()=>({})});
     for(const k of ['getLatestPoll','getBaseline','getBnfChain','getBnfBreadth','getGlobalDirection'])p.bridge[k]=()=>'{}';
+    p.bridge.resolveManualPaperLot=()=>JSON.stringify({resolved:true,expiry:'2026-12-29',number_of_lots:1,contract_lot_size:30,quantity_units:30});
     return {p,alerts,sounds};
   };
   n.failNext=['FAIL'];

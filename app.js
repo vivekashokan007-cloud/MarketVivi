@@ -4921,179 +4921,76 @@ async function takeTrade(candidateId, isPaper = false) {
     }
 }
 
+function manualPaperFormState() {
+    const single = /^LONG_(CE|PE)$/.test(document.getElementById('mt-type')?.value || '');
+    document.querySelectorAll('[data-manual-sell]').forEach(el => { el.hidden = single; });
+}
+
+function manualPaperContractKey(chain, expiry, strike, option, enteredKey = '') {
+    const leg = chain?.strikes?.[String(strike)]?.[option];
+    const cachedKey = leg?.contract_expiry === expiry && leg?.underlying_key === 'NSE_INDEX|Nifty Bank'
+        ? (leg.instrument_key || leg.instrumentKey || '') : '';
+    if (cachedKey && enteredKey && cachedKey !== enteredKey) throw Error('The entered contract key differs from the cached contract for this expiry and strike.');
+    return cachedKey || enteredKey;
+}
+
+function buildManualPaperTrade(input, lot, now = new Date()) {
+    const type = input.type;
+    if (!['LONG_CE','LONG_PE','BEAR_CALL','BULL_PUT','BEAR_PUT','BULL_CALL'].includes(type)) throw Error('Select a supported Paper strategy.');
+    const single = type.startsWith('LONG_');
+    const credit = ['BEAR_CALL','BULL_PUT'].includes(type);
+    const expiryDate = new Date(input.expiry + 'T00:00:00Z');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.expiry) || !Number.isFinite(expiryDate.getTime()) || expiryDate.toISOString().slice(0,10) !== input.expiry) throw Error('Enter a valid contract expiry.');
+    if (!lot?.resolved || lot.expiry !== input.expiry || !Number.isSafeInteger(input.lots) || input.lots < 1 || lot.number_of_lots !== input.lots ||
+        !Number.isSafeInteger(lot.contract_lot_size) || lot.contract_lot_size < 1 || lot.quantity_units !== input.lots * lot.contract_lot_size) throw Error('The dated contract lot could not be verified.');
+    const required = single ? ['buyStrike','buyPrice','stop','target'] : ['buyStrike','buyPrice','sellStrike','sellPrice','stop','target'];
+    if (!required.every(k => typeof input[k] === 'number' && Number.isFinite(input[k]) && input[k] > 0)) throw Error('Enter positive strikes, entry prices, stop and target.');
+    if (!input.reason?.trim()) throw Error('Enter the reason for this Paper trade.');
+    if (!/^NSE_FO\|[^\s|]+$/.test(input.buyKey) || !single && (!/^NSE_FO\|[^\s|]+$/.test(input.sellKey) || input.buyKey === input.sellKey)) throw Error('Enter the exact Upstox instrument key for each leg.');
+    const call = ['LONG_CE','BEAR_CALL','BULL_CALL'].includes(type);
+    const option = call ? 'CE' : 'PE';
+    const premium = single ? input.buyPrice : +(credit ? input.sellPrice-input.buyPrice : input.buyPrice-input.sellPrice).toFixed(2);
+    const width = single ? 0 : Math.abs(input.sellStrike-input.buyStrike);
+    if (premium <= 0 || !single && (premium >= width || ((call === credit) ? input.buyStrike <= input.sellStrike : input.buyStrike >= input.sellStrike))) throw Error('Check strike order and the net entry premium for this strategy.');
+    if (credit ? !(input.target < premium && input.stop > premium) : !(input.stop < premium && input.target > premium)) throw Error('The stop and target must bracket the entry premium in the correct direction.');
+    if (!single && (input.stop >= width || input.target >= width)) throw Error('Spread exit premiums must be below the strike width.');
+    const units = lot.quantity_units;
+    const maxProfit = single ? (call ? null : Math.max(0,input.buyStrike-premium)*units) : (credit ? premium : width-premium)*units;
+    const snapshot = {manual_entry:true, price_basis:'OWNER_RECORDED_PAPER_FILL', exchange_freshness_verified:false,
+        ...lot, buy_instrument_key:input.buyKey, sell_instrument_key:single?null:input.sellKey, owner_exit_plan:{stop_close_premium:input.stop,target_close_premium:input.target,reason:input.reason.trim()},
+        stop_loss:Math.abs(input.stop-premium)*units, target_profit:Math.abs(input.target-premium)*units};
+    return {strategy_type:type,index_key:'BNF',expiry:input.expiry,entry_date:now.toISOString(),
+        entry_premium:premium,width,is_credit:credit,buy_strike:input.buyStrike,buy_type:option,buy_ltp:input.buyPrice,
+        buy_instrument_key:input.buyKey, sell_strike:single?null:input.sellStrike,sell_type:single?null:option,
+        sell_ltp:single?null:input.sellPrice,sell_instrument_key:single?null:input.sellKey,
+        max_profit:maxProfit,max_loss:(credit?width-premium:premium)*units,
+        lots:input.lots,contract_lot_size:lot.contract_lot_size,quantity_units:units,lot_size:units,
+        number_of_lots:input.lots,paper:true,status:'OPEN',current_pnl:0,peak_pnl:0,trade_mode:null,entry_snapshot:snapshot};
+}
+
 async function logManualTrade() {
-    const type = document.getElementById('mt-type').value;
-    const indexKey = document.getElementById('mt-index').value;
-    if (!bnfNewEntryAllowed(indexKey)) { alert('New entries are Bank Nifty only.'); return; }
-    const sellStrike = parseFloat(document.getElementById('mt-sell').value);
-    const buyStrike = parseFloat(document.getElementById('mt-buy').value);
-    const sellLTP = parseFloat(document.getElementById('mt-sell-ltp').value);
-    const buyLTP = parseFloat(document.getElementById('mt-buy-ltp').value);
-    const isPaper = true; // Manual logging is Paper only; historical Real records retain close handlers.
-    const tradeMode = null; // No new intraday/swing classification.
-
-    if (!sellStrike || !buyStrike || !sellLTP || !buyLTP) {
-        alert('Please fill all fields');
-        return;
-    }
-
-    // Paper trade limit
-    if (isPaper && !canPaperTrade(indexKey)) {
-        alert(`❌ Paper trade limit reached for ${indexKey} (max ${paperTradeCapacity(indexKey).limit}). Close one first.`);
-        return;
-    }
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(STATE.bnfExpiry || ''))) {
-        alert('Bank Nifty expiry is unavailable. Refresh the chain and verify the contract before logging this trade.');
-        return;
-    }
-
-    const isCredit = C.CREDIT_TYPES.includes(type);
-    const width = Math.abs(sellStrike - buyStrike);
-    const netPremium = isCredit ? +(sellLTP - buyLTP).toFixed(2) : +(buyLTP - sellLTP).toFixed(2);
-    const lotSize = indexKey === 'BNF' ? C.BNF_LOT : C.NF_LOT;
-    const maxProfit = isCredit ? Math.round(netPremium * lotSize) : Math.round((width - netPremium) * lotSize);
-    const maxLoss = isCredit ? Math.round((width - netPremium) * lotSize) : Math.round(netPremium * lotSize);
-
-    // Determine sell/buy types from strategy
-    const sellType = (type === 'BEAR_CALL' || type === 'BULL_CALL') ? 'CE' : 'PE';
-    const buyType = sellType;
-
-    const trade = {
-        strategy_type: type,
-        index_key: indexKey,
-        expiry: indexKey === 'BNF' ? STATE.bnfExpiry : STATE.nfExpiry,
-        entry_date: new Date().toISOString(),
-        entry_spot: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.bnfSpot || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.bnfSpot) : ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.nfSpot || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.nfSpot),
-        entry_vix: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.vix || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.vix,
-        entry_atm_iv: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.bnfAtmIv || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.bnfAtmIv) : ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.nfAtmIv || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.nfAtmIv),
-        entry_premium: netPremium,
-        width,
-        sell_strike: sellStrike,
-        sell_type: sellType,
-        sell_ltp: sellLTP,
-        buy_strike: buyStrike,
-        buy_type: buyType,
-        buy_ltp: buyLTP,
-        max_profit: maxProfit,
-        max_loss: maxLoss,
-        is_credit: isCredit,
-        // Manual trade logging is display/storage only; native brain will assess forces on later polls.
-        force_alignment: null,
-        force_f1: null,
-        force_f2: null,
-        force_f3: null,
-        entry_pcr: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.pcr || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.pcr) : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.pcr || null),
-        entry_futures_premium: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.futuresPremBnf || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.futuresPremBnf) : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.futuresPremium || null),
-        entry_max_pain: indexKey === 'BNF' ? ((safeParseNB(NativeBridge.getLatestPoll(), {}))?.maxPainBnf ?? (JSON.parse(NativeBridge.getBnfChain() || '{}'))?.maxPain) : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.maxPain ?? null),
-        entry_sell_oi: (() => {
-            const ch = indexKey === 'BNF' ? safeParseNB(NativeBridge.getBnfChain(), {}) : safeParseNB(NativeBridge.getNfChain(), {});
-            return ch?.strikes?.[sellStrike]?.[sellType]?.oi ?? null;
-        })(),
-        entry_sell_oi2: null,
-        lot_size: lotSize,
-        entry_bias: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.bias?.label || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.bias?.label,
-        entry_bias_net: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.bias?.net || (JSON.parse(NativeBridge.getBaseline() || '{}'))?.bias?.net,
-        entry_regime: bd.institutionalRegime?.regime || null,
-        entry_credit_confidence: bd.institutionalRegime?.creditConfidence || null,
-        entry_wall_score: null, // manual trade — no candidate wall score
-        entry_gamma_risk: null, // manual trade — no candidate gamma
-        entry_dii_cash: (function(){ const m = readValidatedMorningFiiDii(); return m.diiCash; })(),
-        entry_absorption_ratio: bd.institutionalRegime?.absorptionRatio ?? null,
-        entry_gap_sigma: bd.gapInfo?.sigma ?? null,
-        entry_gap_type: bd.gapInfo?.type || null,
-        status: 'OPEN',
-        current_pnl: 0,
-        peak_pnl: 0,
-        lots: 1,
-        paper: isPaper,
-        // b91: IC/IB always intraday — 0% overnight survival
-        trade_mode: tradeMode,
-
-        // ═══ MANUAL TRADE SNAPSHOT — market environment (no candidate data) ═══
-        entry_snapshot: {
-            candidate_rank: null,
-            varsity_tier: null,
-            context_score: null,
-            ev: null,
-            manual_entry: true,
-            near_atm_pcr: indexKey === 'BNF' ? (safeParseNB(NativeBridge.getLatestPoll(), {}))?.nearAtmPCR : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.nearAtmPCR ?? null),
-            iv_percentile: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.ivPercentile ?? null,
-            spot_sigma: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.spotSigma ?? null,
-            ...(function(){ const poll = safeParseNB(NativeBridge.getLatestPoll(), {}); const a = readVixPreviousCloseAttribution(poll?.vix); return { previous_close: a.previous_close, previous_close_date: a.previous_close_date }; })(),
-            call_wall: indexKey === 'BNF' ? (safeParseNB(NativeBridge.getLatestPoll(), {}))?.bnfCallWall : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.callWallStrike ?? null),
-            put_wall: indexKey === 'BNF' ? (safeParseNB(NativeBridge.getLatestPoll(), {}))?.bnfPutWall : ((JSON.parse(NativeBridge.getNfChain() || '{}'))?.putWallStrike ?? null),
-            bias_signals: (safeParseNB(NativeBridge.getLatestPoll(), {}))?.bias?.signals?.map(s => ({ n: s.name, d: s.dir, v: s.value })) || [],
-            morning_bias: bd.morningBias?.label || null,
-            bias_drift: STATE.biasDrift ?? 0,
-            sell_oi: (() => {
-                const ch = indexKey === 'BNF' ? safeParseNB(NativeBridge.getBnfChain(), {}) : safeParseNB(NativeBridge.getNfChain(), {});
-                return ch?.strikes?.[sellStrike]?.[sellType]?.oi ?? null;
-            })(),
-            sell_oi2: null,
-            regime: bd.institutionalRegime?.regime || null,
-            bnf_breadth_pct: safeParseNB(NativeBridge.getBnfBreadth(), {})?.pct ?? null,
-            dow_close: (JSON.parse(NativeBridge.getGlobalDirection() || '{}'))?.dowClose ?? null,
-            crude_settle: (JSON.parse(NativeBridge.getGlobalDirection() || '{}'))?.crudeSettle ?? null,
-            gap_sigma: bd.gapInfo?.sigma ?? null,
-            minutes_since_open: API.minutesSinceOpen() ?? null,
-            lot_size: lotSize,
-            // Cost & calibration
-            event_driven: document.getElementById('mt-event')?.checked || false
-        }
-    };
-
-    const saved = await DB.insertTrade(trade);
-    if (saved) {
-        trade.id = saved.id;
-        presentCloudSavedEntry(trade);
-        if (!(JSON.parse(NativeBridge.getServiceStatus() || '{}').running)) startWatchLoop();
-    } else {
-        // Retry with essential fields only
-        const essentialTrade = {
-            strategy_type: trade.strategy_type,
-            index_key: trade.index_key,
-            expiry: trade.expiry,
-            entry_date: trade.entry_date,
-            entry_spot: trade.entry_spot,
-            entry_vix: trade.entry_vix,
-            entry_premium: trade.entry_premium,
-            width: trade.width,
-            sell_strike: trade.sell_strike,
-            sell_type: trade.sell_type,
-            sell_ltp: trade.sell_ltp,
-            buy_strike: trade.buy_strike,
-            buy_type: trade.buy_type,
-            buy_ltp: trade.buy_ltp,
-            max_profit: trade.max_profit,
-            max_loss: trade.max_loss,
-            is_credit: trade.is_credit,
-            force_alignment: trade.force_alignment,
-            entry_bias: trade.entry_bias,
-            status: 'OPEN',
-            current_pnl: 0,
-            peak_pnl: 0,
-            lots: 1,
-            paper: isPaper,
-            trade_mode: tradeMode
-        };
-        const retry = await DB.insertTrade(essentialTrade);
-        if (retry) {
-            trade.id = retry.id;
-            presentCloudSavedEntry(trade);
-            if (!(JSON.parse(NativeBridge.getServiceStatus() || '{}').running)) startWatchLoop();
-            // Try to add full snapshot (non-blocking)
-            DB.updateTrade(retry.id, {
-                force_f1: trade.force_f1, force_f2: trade.force_f2, force_f3: trade.force_f3,
-                entry_pcr: trade.entry_pcr, entry_bias_net: trade.entry_bias_net,
-                entry_snapshot: trade.entry_snapshot
-            }).catch(() => {});
-        } else if (isPaper) {
-            saveOfflinePaperEntry(trade);
-        } else {
-            alert('❌ Manual trade log failed! Check Debug panel for error.');
-        }
-    }
+    if (STATE.manualPaperSaving) return;
+    const value = id => (document.getElementById(id)?.value || '').trim();
+    try {
+        const expiry = value('mt-expiry') || STATE.bnfExpiry || readNativeJson('getBnfChain', {}).expiry || '';
+        const lots = Number(value('mt-lots'));
+        const lot = readNativeJson('resolveManualPaperLot', null, expiry, lots);
+        const chain = readNativeJson('getBnfChain', {});
+        const option = ['LONG_CE','BEAR_CALL','BULL_CALL'].includes(value('mt-type')) ? 'CE' : 'PE';
+        const trade = buildManualPaperTrade({type:value('mt-type'),expiry,lots,
+            buyStrike:Number(value('mt-buy')),buyPrice:Number(value('mt-buy-ltp')),buyKey:manualPaperContractKey(chain,expiry,Number(value('mt-buy')),option,value('mt-buy-key')),
+            sellStrike:Number(value('mt-sell')),sellPrice:Number(value('mt-sell-ltp')),sellKey:value('mt-type').startsWith('LONG_') ? '' : manualPaperContractKey(chain,expiry,Number(value('mt-sell')),option,value('mt-sell-key')),
+            stop:Number(value('mt-stop')),target:Number(value('mt-target')),reason:value('mt-reason')},lot);
+        const poll = readNativeJson('getLatestPoll', {});
+        const previousClose = readVixPreviousCloseAttribution(poll?.vix);
+        Object.assign(trade.entry_snapshot, previousClose);
+        if (!canPaperTrade('BNF')) throw Error('Paper trade limit reached for BNF (max ' + paperTradeCapacity('BNF').limit + '). Close one first.');
+        STATE.manualPaperSaving = true;
+        const saved = await DB.insertTrade(trade);
+        if (saved) { trade.id=saved.id; presentCloudSavedEntry(trade); }
+        else saveOfflinePaperEntry(trade);
+    } catch (error) { alert('Paper trade was not logged: ' + (error.message || String(error))); }
+    finally { STATE.manualPaperSaving = false; }
 }
 
 function paperCloseErrorMessage(error) {
@@ -5689,14 +5586,16 @@ function bnfRefreshPositionStatus(c = bnfPaperCardView()) {
     const managed = document.getElementById('bnf-managed-positions');
     if (managed && !(managed.contains(document.activeElement) && document.activeElement.matches('input, textarea, select'))) managed.innerHTML = bnfPositionCards(c);
     renderFooter();
+    renderTicker();
+    renderMarket();
 }
 
 function bnfPaperSubmitSettlement(expiry, button) {
     const form = button?.closest('.bnfp-settlement-form');
     const v = parseFloat(form?.querySelector('[data-settle-value]')?.value);
-    const ref = (form?.querySelector('[data-settle-reference]')?.value || '').trim() || 'owner entry';
+    const ref = (form?.querySelector('[data-settle-reference]')?.value || '').trim();
     const bridge = nativeBridge();
-    if (!Number.isFinite(v) || v <= 0 || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value.'); return; }
+    if (!Number.isFinite(v) || v <= 0 || !ref || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value and its NSE source reference.'); return; }
     if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '? It will be booked once.')) return;
     const res = safeParseNB(bridge.setBnfPaperSettlementValue(String(expiry), v, ref), null) || {};
     STATE.bnfPaperLastTap = { decision_id: '', status: (res.queued || res.stored) ? 'SETTLEMENT_VALUE_QUEUED_BOOKED_BY_NEXT_POLL' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
@@ -6323,7 +6222,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.129', build: 560, app_js_v: 1425 };
+const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1426 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -6987,6 +6886,8 @@ function applyRuleBFills() {
 
 function friendlyType(type) {
     return {
+        LONG_CE: 'Buy CALL',
+        LONG_PE: 'Buy PUT',
         BEAR_CALL: 'Bear Call',
         BULL_PUT: 'Bull Put',
         BEAR_PUT: 'Bear Put',
@@ -9450,9 +9351,10 @@ function renderTradeCard(t, isPaper) {
     <div class="position-card${paperClass}" style="border-left:4px solid ${cardBorderColor}">
         <div class="pos-header">
             <span class="pos-title">${icon} ${t.index_key} ${friendlyType(t.strategy_type)} ${modeTag}${horizonTag}${horizonNote}</span>
-            <span class="pos-strikes">${t.sell_strike}/${t.buy_strike} W:${t.width}</span>
+            <span class="pos-strikes">${/^LONG_(CE|PE)$/.test(t.strategy_type) ? `${escapeHtml(String(t.buy_strike))} ${escapeHtml(t.buy_type)}` : `${t.sell_strike}/${t.buy_strike} W:${t.width}`}</span>
         </div>
         <div class="pos-timing">${t.entry_date ? `⏱ ${entryDateShort} ${entryTime} · ${elapsed} ago` : ''}</div>
+        ${t.entry_snapshot?.owner_exit_plan ? `<div class="brain-detail">Owner exit plan · stop close premium ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.stop_close_premium))} · target ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.target_close_premium))}<br>${escapeHtml(t.entry_snapshot.owner_exit_plan.reason)}</div>` : ''}
         <div class="pos-pnl ${pnlClass}">
             ${isPaper ? 'Net If Closed Now' : 'P&L'}: ${moneyOrUnavailable(headlinePnl)}
             ${asFiniteNumber(t.peak_pnl) > 0 ? `<span class="pos-peak">(gross peak ₹${localeNumberOrFallback(t.peak_pnl)})</span>` : ''}
@@ -9464,7 +9366,7 @@ function renderTradeCard(t, isPaper) {
         ${savedMarginLine}
         <div class="control-section">
             ${t.max_profit || t.max_loss ? `<div style="display:flex;justify-content:space-between;font-size:11px;padding:4px 0;border-bottom:1px solid var(--border)">
-                <span style="color:var(--green)">🎯 Max: ₹${localeNumberOrFallback(t.max_profit, '0')}</span>
+                <span style="color:var(--green)">🎯 Max: ${t.strategy_type === 'LONG_CE' && t.max_profit == null ? 'Unbounded' : '₹' + localeNumberOrFallback(t.max_profit, 'unavailable')}</span>
                 <span style="color:var(--text-muted)">${isPaper ? 'Net' : 'P&L'}: ${t.max_profit > 0 && headlinePnlNum !== null ? `${Math.round(headlinePnlNum / t.max_profit * 100)}%` : '--'} of max</span>
                 <span style="color:var(--danger)">🛑 Loss: ₹${localeNumberOrFallback(t.max_loss, '0')}</span>
             </div>` : ''}
@@ -9666,7 +9568,9 @@ function renderPosition(snapshot = null) {
         <div class="input-grid">
             <div class="input-group">
                 <label>Type</label>
-                <select id="mt-type" class="input-field">
+                <select id="mt-type" class="input-field" onchange="manualPaperFormState()">
+                    <option value="LONG_CE">Buy CALL</option>
+                    <option value="LONG_PE">Buy PUT</option>
                     <option value="BEAR_CALL">Bear Call</option>
                     <option value="BULL_PUT">Bull Put</option>
                     <option value="BEAR_PUT">Bear Put</option>
@@ -9682,12 +9586,11 @@ function renderPosition(snapshot = null) {
                 </select>
             </div>
             <div class="input-group"><label>Account</label><div class="input-field">Paper only · Real disabled</div></div>
-            <div class="input-group">
-                <label style="display:flex;align-items:center;gap:6px">
-                    <input type="checkbox" id="mt-event"> 🎲 Event-driven (luck)
-                </label>
-            </div>
-            <div class="input-group">
+            <div class="input-group"><label>Contract expiry</label><input id="mt-expiry" class="input-field" type="date" value="${escapeHtml(STATE.bnfExpiry || readNativeJson('getBnfChain', {}).expiry || '')}"></div>
+            <div class="input-group"><label>Lots</label><input id="mt-lots" class="input-field" type="number" min="1" step="1" value="1"></div>
+            <div class="input-group"><label>Buy contract key (optional with cached chain)</label><input id="mt-buy-key" class="input-field" placeholder="NSE_FO|instrument token"></div>
+            <div class="input-group" data-manual-sell hidden><label>Sell contract key (optional with cached chain)</label><input id="mt-sell-key" class="input-field" placeholder="NSE_FO|instrument token"></div>
+            <div class="input-group" data-manual-sell hidden>
                 <label>Sell Strike</label>
                 <input type="text" inputmode="numeric" id="mt-sell" class="input-field" placeholder="55500">
             </div>
@@ -9695,15 +9598,21 @@ function renderPosition(snapshot = null) {
                 <label>Buy Strike</label>
                 <input type="text" inputmode="numeric" id="mt-buy" class="input-field" placeholder="55800">
             </div>
-            <div class="input-group">
-                <label>Sell LTP (₹)</label>
+            <div class="input-group" data-manual-sell hidden>
+                <label>Sell fill premium (₹)</label>
                 <input type="text" inputmode="decimal" id="mt-sell-ltp" class="input-field" placeholder="429.3">
             </div>
             <div class="input-group">
-                <label>Buy LTP (₹)</label>
+                <label>Buy fill premium (₹)</label>
                 <input type="text" inputmode="decimal" id="mt-buy-ltp" class="input-field" placeholder="334.85">
             </div>
         </div>
+        <div class="input-grid">
+            <div class="input-group"><label>Stop close premium (points)</label><input id="mt-stop" class="input-field" type="number" min="0" step="any"></div>
+            <div class="input-group"><label>Target close premium (points)</label><input id="mt-target" class="input-field" type="number" min="0" step="any"></div>
+            <div class="input-group"><label>Reason and exit plan</label><textarea id="mt-reason" class="input-field"></textarea></div>
+        </div>
+        <div class="brain-detail">Records your Paper fill and exit plan. Prices are owner-entered. The dated NSE lot is checked by the app. Close now requires fresh quotes.</div>
         <button class="btn-primary" onclick="logManualTrade()" style="margin-top:8px">📌 Log Trade</button>
     </details>`;
 
@@ -9944,7 +9853,7 @@ function renderML(snapshot = null) {
     el.innerHTML = `<section class="section"><h2>🧠 Active projection model</h2>
         <div class="brain-card"><b>BNF premium projection · Paper only</b>
         <div class="brain-detail">Artifact status: ${e(artifacts.status || 'Not available')}<br>
-        ${bundles.map(b => `${e(b.session_date)}${b.session_date !== today ? ' · reused bundle' : ' · current session'} · SHA ${e(String(b.payload_sha256 || '').slice(0,12))}<br>Training cutoff ${bnfIst(b.training_cutoff_ms)}`).join('<br>') || 'No verified bundle reported'}<br>Horizon coverage: ${e(String((artifacts.own || []).length))} current · ${e(String((artifacts.reused || []).length))} reused<br>
+        ${bundles.map(b => `${e(b.session_date)}${b.session_date !== today ? ' · reused bundle' : ' · current session'} · SHA ${e(String(b.payload_sha256 || '').slice(0,12))}<br>Training cutoff ${bnfIst(b.training_cutoff_ms)}`).join('<br>') || ((artifacts.own || []).length + (artifacts.reused || []).length > 0 ? 'Verified horizon coverage reported below; bundle identity unavailable' : 'No verified bundle reported')}<br>Horizon coverage: ${e(String((artifacts.own || []).length))} current · ${e(String((artifacts.reused || []).length))} reused<br>
         Clock: ${c?.forecast_clock_authorization ? 'Research clock (see limitations)' : 'Not reported'}<br>Calibration: not established · Retraining / activation: not run by this screen</div></div></section>
         <section class="section"><h2>📋 Today's decision review</h2><div class="brain-card">
         ${st ? `<div class="brain-detail">As of ${bnfIst(st.as_of_ms)}<br>Retained poll records: ${e(String(st.retained_poll_count))} · Journal ${e(st.journal_status)} · Latest save ${e(st.evidence_status)}<br>

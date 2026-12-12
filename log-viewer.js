@@ -360,6 +360,8 @@
     },
 
     refresh() {
+      const details = document.getElementById('bnf-log-details');
+      if (details && typeof bnfLogsDetailsHtml === 'function') details.innerHTML = bnfLogsDetailsHtml();
       if (!bridgeAvailable()) return;
       try {
         const filterArg = JSON.stringify({ filter: this.state.filter, limit: 120 });
