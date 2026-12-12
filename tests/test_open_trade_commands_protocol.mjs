@@ -142,7 +142,7 @@ function loadPwa(native, { state = {}, db = {} } = {}) {
   vm.createContext(ctx);
   const code = [fn('nativeBridge'), fn('safeParseNB'), fn('readNativeJson'), fn('readNativeValue'), fn('mergeGrossPeak'), fn('mergeGrossTrough'),
     fn('currentOpenTrades'), fn('findOpenTradeById'), fn('ev12NativeOpenIds'), fn('ev12InstallOpen'), fn('openPositionsEmptyHtml'),
-    protocolRegion, fn('manualPaperContractKey'), fn('buildManualPaperTrade'), fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
+    protocolRegion, fn('manualPaperContractKey'), fn('buildManualPaperTrade'), fn('attachManualPaperContext'), fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
   vm.runInContext(code, ctx);
   vm.runInContext(resumeSrc, ctx);
   return { ctx, base, native, logs, warns, bridge, resume: () => base.__resume(), STATE: base.STATE, run: (c) => vm.runInContext(c, ctx) };

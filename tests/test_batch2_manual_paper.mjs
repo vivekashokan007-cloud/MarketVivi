@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {fn} from './b560_projection_harness.mjs';
 const context=vm.createContext({Date,Number,Error});
-vm.runInContext(fn('manualPaperContractKey') + fn('buildManualPaperTrade'),context);
+vm.runInContext(fn('manualPaperContractKey') + fn('buildManualPaperTrade') + fn('attachManualPaperContext'),context);
 const input=()=>({type:'LONG_CE',expiry:'2026-12-29',lots:2,buyStrike:64000,buyPrice:100,buyKey:'NSE_FO|123',sellStrike:63500,sellPrice:150,sellKey:'NSE_FO|456',stop:80,target:140,reason:'Owner thesis'});
 const lot=()=>({resolved:true,expiry:'2026-12-29',number_of_lots:2,contract_lot_size:30,quantity_units:60,lot_source:'dated rule'});
 test('CALL and PUT record one long leg with bounded debit and exact quantity',()=>{
@@ -45,4 +45,17 @@ test('cached contract keys are used only for the exact BNF expiry and strike',()
  chain.strikes[64000].CE.underlying_key='NSE_INDEX|Nifty 50';
  assert.equal(context.manualPaperContractKey(chain,'2026-12-29',64000,'CE'),'');
  assert.equal(context.manualPaperContractKey({},'2026-12-29',64000,'CE','NSE_FO|owner'),'NSE_FO|owner');
+});
+
+test('market context survives manual save without replacing fill and quantity authority',()=>{
+ const t=context.buildManualPaperTrade(input(),lot());
+ context.attachManualPaperContext(t,{poll:{bnfSpot:64001,vix:14,pcr:1.2},baseline:{bnfSpot:63000},
+  breadth:{pct:55},morning:{diiCash:100},analysis:{gapInfo:{sigma:0.3}},
+  minutesSinceOpen:50});
+ assert.equal(t.entry_spot,64001);assert.equal(t.entry_vix,14);assert.equal(t.entry_pcr,1.2);
+ assert.equal(t.entry_snapshot.bnf_breadth_pct,55);assert.equal(t.entry_dii_cash,100);
+ assert.equal(t.entry_snapshot.quantity_units,60);assert.equal(t.entry_premium,100);
+ assert.equal(t.entry_snapshot.owner_exit_plan.reason,'Owner thesis');
+ assert.equal(t.entry_snapshot.exchange_freshness_verified,false);
+ assert.equal(t.entry_snapshot.market_context_basis,'CACHED_DISPLAY_CONTEXT_NOT_EXECUTION_QUOTES');
 });

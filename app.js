@@ -4968,6 +4968,36 @@ function buildManualPaperTrade(input, lot, now = new Date()) {
         number_of_lots:input.lots,paper:true,status:'OPEN',current_pnl:0,peak_pnl:0,trade_mode:null,entry_snapshot:snapshot};
 }
 
+function attachManualPaperContext(trade, context = {}) {
+    const {poll = {}, baseline = {}, chain = {}, analysis = {}, breadth = {}, global = {}, morning = {}} = context;
+    const regime = analysis.institutionalRegime || {};
+    const sellLeg = chain.strikes?.[String(trade.sell_strike)]?.[trade.sell_type];
+    const sellOi = sellLeg?.contract_expiry === trade.expiry ? sellLeg.oi ?? null : null;
+    Object.assign(trade, {
+        entry_spot:poll.bnfSpot ?? baseline.bnfSpot ?? null, entry_vix:poll.vix ?? baseline.vix ?? null,
+        entry_atm_iv:poll.bnfAtmIv ?? baseline.bnfAtmIv ?? null,
+        entry_pcr:poll.pcr ?? baseline.pcr ?? null,
+        entry_futures_premium:poll.futuresPremBnf ?? baseline.futuresPremBnf ?? null,
+        entry_max_pain:poll.maxPainBnf ?? chain.maxPain ?? null, entry_sell_oi:sellOi,
+        entry_bias:poll.bias?.label ?? baseline.bias?.label ?? null,
+        entry_bias_net:poll.bias?.net ?? baseline.bias?.net ?? null,
+        entry_regime:regime.regime ?? null, entry_credit_confidence:regime.creditConfidence ?? null,
+        entry_dii_cash:morning.diiCash ?? null, entry_absorption_ratio:regime.absorptionRatio ?? null,
+        entry_gap_sigma:analysis.gapInfo?.sigma ?? null, entry_gap_type:analysis.gapInfo?.type ?? null
+    });
+    Object.assign(trade.entry_snapshot, {
+        market_context_basis:'CACHED_DISPLAY_CONTEXT_NOT_EXECUTION_QUOTES',
+        near_atm_pcr:poll.nearAtmPCR ?? null, iv_percentile:poll.ivPercentile ?? null,
+        spot_sigma:poll.spotSigma ?? null, call_wall:poll.bnfCallWall ?? null, put_wall:poll.bnfPutWall ?? null,
+        bias_signals:Array.isArray(poll.bias?.signals) ? poll.bias.signals.map(s => ({n:s.name,d:s.dir,v:s.value})) : [],
+        morning_bias:analysis.morningBias?.label ?? null, bias_drift:context.biasDrift ?? null,
+        sell_oi:sellOi, regime:regime.regime ?? null, bnf_breadth_pct:breadth.pct ?? null,
+        dow_close:global.dowClose ?? null, crude_settle:global.crudeSettle ?? null,
+        gap_sigma:analysis.gapInfo?.sigma ?? null, minutes_since_open:context.minutesSinceOpen ?? null
+    });
+    return trade;
+}
+
 async function logManualTrade() {
     if (STATE.manualPaperSaving) return;
     const value = id => (document.getElementById(id)?.value || '').trim();
@@ -4982,13 +5012,18 @@ async function logManualTrade() {
             sellStrike:Number(value('mt-sell')),sellPrice:Number(value('mt-sell-ltp')),sellKey:value('mt-type').startsWith('LONG_') ? '' : manualPaperContractKey(chain,expiry,Number(value('mt-sell')),option,value('mt-sell-key')),
             stop:Number(value('mt-stop')),target:Number(value('mt-target')),reason:value('mt-reason')},lot);
         const poll = readNativeJson('getLatestPoll', {});
+        attachManualPaperContext(trade,{poll,chain,baseline:readNativeJson('getBaseline', {}),
+            analysis:typeof bd === 'object' && bd ? bd : {},breadth:readNativeJson('getBnfBreadth', {}),
+            global:readNativeJson('getGlobalDirection', {}),morning:readValidatedMorningFiiDii(),
+            minutesSinceOpen:API.minutesSinceOpen(),biasDrift:STATE.biasDrift});
         const previousClose = readVixPreviousCloseAttribution(poll?.vix);
         Object.assign(trade.entry_snapshot, previousClose);
         if (!canPaperTrade('BNF')) throw Error('Paper trade limit reached for BNF (max ' + paperTradeCapacity('BNF').limit + '). Close one first.');
         STATE.manualPaperSaving = true;
         const saved = await DB.insertTrade(trade);
         if (saved) { trade.id=saved.id; presentCloudSavedEntry(trade); }
-        else saveOfflinePaperEntry(trade);
+        else if (!saveOfflinePaperEntry(trade)) return;
+        if (!readNativeJson('getServiceStatus', {}).running) startWatchLoop();
     } catch (error) { alert('Paper trade was not logged: ' + (error.message || String(error))); }
     finally { STATE.manualPaperSaving = false; }
 }
