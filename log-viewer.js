@@ -277,8 +277,6 @@
       if (typeof renderResearchCollector === 'function') renderResearchCollector();
       if (typeof renderCloseOpenCapture === 'function') renderCloseOpenCapture();
       if (typeof renderSessionEvidence === 'function') renderSessionEvidence();
-      const details = document.getElementById('bnf-log-details');
-      if (details && typeof bnfLogsDetailsHtml === 'function') details.innerHTML = bnfLogsDetailsHtml();
       if (this.state.mounted) {
         this.updateModeBadge();
         this.refresh();
@@ -361,7 +359,18 @@
 
     refresh() {
       const details = document.getElementById('bnf-log-details');
-      if (details && typeof bnfLogsDetailsHtml === 'function') details.innerHTML = bnfLogsDetailsHtml();
+      if (details && typeof bnfLogsDetailsHtml === 'function') {
+        const html = bnfLogsDetailsHtml();
+        if (details.dataset.renderedHtml !== html) {
+          const open = new Set(Array.from(details.querySelectorAll('details[open]'),
+            drawer => drawer.querySelector('summary')?.textContent));
+          details.innerHTML = html;
+          details.dataset.renderedHtml = html;
+          for (const drawer of details.querySelectorAll('details')) {
+            drawer.open = open.has(drawer.querySelector('summary')?.textContent);
+          }
+        }
+      }
       if (!bridgeAvailable()) return;
       try {
         const filterArg = JSON.stringify({ filter: this.state.filter, limit: 120 });

@@ -1554,6 +1554,33 @@ const DB = {
             return null;
         }
     },
+    async saveManualEntry(trade) {
+        const sb = this.supabase;
+        if (!sb) return { unavailable: true };
+        const uid = trade.entry_snapshot.manual_entry_uid;
+        try {
+            const row = sanitizeTradeForInsert(trade);
+            const { error } = await sb.from('trades_v2').upsert(
+                { ...row, manual_entry_uid: uid }, { onConflict: 'manual_entry_uid', ignoreDuplicates: true });
+            // A schema rejection is definite for a first attempt. A prior attempt may still have committed.
+            if (error && ['PGRST204', '42703', '42P10'].includes(error.code)) return { unavailable: true };
+            if (error && /^(22|23|42501)/.test(error.code || '')) {
+                const known = await this.readManualEntry(uid);
+                return known.row ? known : { rejected: error.code };
+            }
+            return await this.readManualEntry(uid);
+        } catch (_) {
+            return await this.readManualEntry(uid);
+        }
+    },
+    async readManualEntry(uid) {
+        try {
+            const { data, error } = await this.supabase.from('trades_v2').select('id,status,paper')
+                .eq('manual_entry_uid', uid).maybeSingle();
+            if (!error && data?.paper === true && data.id != null) return { row: data };
+        } catch (_) { /* The cloud result remains unknown. */ }
+        return {};
+    },
     /** EV12 (Codex R1): the row stamped with this acceptance uid, or null. */
     async findTradeByEvUid(uid) {
         try {
@@ -2540,13 +2567,21 @@ function buildCloseLegQuotes(tradeLike = {}) {
     const chain = indexKey === 'NF'
         ? readNativeJson('getNfChain', {})
         : readNativeJson('getBnfChain', {});
-    const legs = {
-        sell: optionLegQuote(chain, tradeLike.sell_strike ?? tradeLike.sellStrike, tradeLike.sell_type ?? tradeLike.sellType),
-        buy: optionLegQuote(chain, tradeLike.buy_strike ?? tradeLike.buyStrike, tradeLike.buy_type ?? tradeLike.buyType),
-        sell2: optionLegQuote(chain, tradeLike.sell_strike2 ?? tradeLike.sellStrike2, tradeLike.sell_type2 ?? tradeLike.sellType2),
-        buy2: optionLegQuote(chain, tradeLike.buy_strike2 ?? tradeLike.buyStrike2, tradeLike.buy_type2 ?? tradeLike.buyType2)
-    };
-    return Object.fromEntries(Object.entries(legs).filter(([, quote]) => quote));
+    const legs = {};
+    for (const side of ['sell', 'buy', 'sell2', 'buy2']) {
+        const role = side.slice(0, side.startsWith('sell') ? 4 : 3);
+        const suffix = side.endsWith('2') ? '2' : '';
+        const strike = tradeLike[role + '_strike' + suffix] ?? tradeLike[role + 'Strike' + suffix];
+        const type = tradeLike[role + '_type' + suffix] ?? tradeLike[role + 'Type' + suffix];
+        const key = tradeLike[role + '_instrument_key' + suffix] ?? tradeLike[role + 'InstrumentKey' + suffix];
+        const leg = chain?.strikes?.[String(Number(strike))]?.[String(type).toUpperCase()];
+        if (!tradeLike.expiry || leg?.contract_expiry !== tradeLike.expiry ||
+            leg.underlying_key !== (indexKey === 'BNF' ? 'NSE_INDEX|Nifty Bank' : 'NSE_INDEX|Nifty 50') ||
+            !key || (leg.instrument_key || leg.instrumentKey) !== key) continue;
+        const quote = optionLegQuote(chain, strike, type);
+        if (quote) legs[side] = quote;
+    }
+    return legs;
 }
 
 function estimateTeacherRoundTripCostBreakdown(tradeLike = {}) {
@@ -4931,7 +4966,15 @@ function manualPaperContractKey(chain, expiry, strike, option, enteredKey = '') 
     const cachedKey = leg?.contract_expiry === expiry && leg?.underlying_key === 'NSE_INDEX|Nifty Bank'
         ? (leg.instrument_key || leg.instrumentKey || '') : '';
     if (cachedKey && enteredKey && cachedKey !== enteredKey) throw Error('The entered contract key differs from the cached contract for this expiry and strike.');
-    return cachedKey || enteredKey;
+    return /^NSE_FO\|[^\s|]+$/.test(cachedKey) ? cachedKey : '';
+}
+
+function validateManualPaperInputs(expiry, lots) {
+    const date = new Date(expiry + 'T00:00:00Z');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== expiry) {
+        throw Error('Enter a valid contract expiry.');
+    }
+    if (!Number.isSafeInteger(lots) || lots < 1 || lots > 2147483647) throw Error('Enter a positive whole number of lots.');
 }
 
 function buildManualPaperTrade(input, lot, now = new Date()) {
@@ -4939,10 +4982,17 @@ function buildManualPaperTrade(input, lot, now = new Date()) {
     if (!['LONG_CE','LONG_PE','BEAR_CALL','BULL_PUT','BEAR_PUT','BULL_CALL'].includes(type)) throw Error('Select a supported Paper strategy.');
     const single = type.startsWith('LONG_');
     const credit = ['BEAR_CALL','BULL_PUT'].includes(type);
-    const expiryDate = new Date(input.expiry + 'T00:00:00Z');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.expiry) || !Number.isFinite(expiryDate.getTime()) || expiryDate.toISOString().slice(0,10) !== input.expiry) throw Error('Enter a valid contract expiry.');
-    if (!lot?.resolved || lot.expiry !== input.expiry || !Number.isSafeInteger(input.lots) || input.lots < 1 || lot.number_of_lots !== input.lots ||
-        !Number.isSafeInteger(lot.contract_lot_size) || lot.contract_lot_size < 1 || lot.quantity_units !== input.lots * lot.contract_lot_size) throw Error('The dated contract lot could not be verified.');
+    validateManualPaperInputs(input.expiry, input.lots);
+    if (!lot?.resolved || lot.expiry !== input.expiry || lot.number_of_lots !== input.lots ||
+        !Number.isSafeInteger(lot.contract_lot_size) || lot.contract_lot_size < 1 ||
+        !Number.isSafeInteger(lot.quantity_units) || lot.quantity_units !== input.lots * lot.contract_lot_size ||
+        lot.quantity_units > 2147483647) {
+        const messages = { EXPIRED_CONTRACT: 'This contract has expired.', INVALID_LOT_COUNT: 'Enter a positive whole number of lots.' };
+        throw Error(messages[lot?.reason] || ('The dated contract lot could not be verified. ' + (lot?.reason || (lot ? '' : 'Update the Android app for lot verification.'))).trim());
+    }
+    if (!Number.isSafeInteger(input.buyStrike) || (!single && !Number.isSafeInteger(input.sellStrike))) {
+        throw Error('Enter whole-number Bank Nifty strikes.');
+    }
     const required = single ? ['buyStrike','buyPrice','stop','target'] : ['buyStrike','buyPrice','sellStrike','sellPrice','stop','target'];
     if (!required.every(k => typeof input[k] === 'number' && Number.isFinite(input[k]) && input[k] > 0)) throw Error('Enter positive strikes, entry prices, stop and target.');
     if (!input.reason?.trim()) throw Error('Enter the reason for this Paper trade.');
@@ -4951,12 +5001,13 @@ function buildManualPaperTrade(input, lot, now = new Date()) {
     const option = call ? 'CE' : 'PE';
     const premium = single ? input.buyPrice : +(credit ? input.sellPrice-input.buyPrice : input.buyPrice-input.sellPrice).toFixed(2);
     const width = single ? 0 : Math.abs(input.sellStrike-input.buyStrike);
-    if (premium <= 0 || !single && (premium >= width || ((call === credit) ? input.buyStrike <= input.sellStrike : input.buyStrike >= input.sellStrike))) throw Error('Check strike order and the net entry premium for this strategy.');
+    if (!Number.isFinite(premium) || premium <= 0 || width > 2147483647 ||
+        (type === 'LONG_PE' && (premium >= input.buyStrike || input.target > input.buyStrike)) || !single && (premium >= width || ((call === credit) ? input.buyStrike <= input.sellStrike : input.buyStrike >= input.sellStrike))) throw Error('Check strike order and the net entry premium for this strategy.');
     if (credit ? !(input.target < premium && input.stop > premium) : !(input.stop < premium && input.target > premium)) throw Error('The stop and target must bracket the entry premium in the correct direction.');
     if (!single && (input.stop >= width || input.target >= width)) throw Error('Spread exit premiums must be below the strike width.');
     const units = lot.quantity_units;
     const maxProfit = single ? (call ? null : Math.max(0,input.buyStrike-premium)*units) : (credit ? premium : width-premium)*units;
-    const snapshot = {manual_entry:true, price_basis:'OWNER_RECORDED_PAPER_FILL', exchange_freshness_verified:false,
+    const snapshot = {manual_entry:true, manual_paper_contract_version:1, price_basis:'OWNER_RECORDED_PAPER_FILL', exchange_freshness_verified:false,
         ...lot, buy_instrument_key:input.buyKey, sell_instrument_key:single?null:input.sellKey, owner_exit_plan:{stop_close_premium:input.stop,target_close_premium:input.target,reason:input.reason.trim()},
         stop_loss:Math.abs(input.stop-premium)*units, target_profit:Math.abs(input.target-premium)*units};
     return {strategy_type:type,index_key:'BNF',expiry:input.expiry,entry_date:now.toISOString(),
@@ -4998,19 +5049,111 @@ function attachManualPaperContext(trade, context = {}) {
     return trade;
 }
 
+async function resolveManualPaperKeys(chain, expiry, legs) {
+    const resolve = data => legs.map(leg => manualPaperContractKey(data, expiry, leg.strike, leg.type, leg.key));
+    let keys = resolve(chain);
+    if (keys.every(Boolean)) return keys;
+    const cached = readNativeJson('getManualPaperContracts', {}, expiry);
+    keys = resolve(cached);
+    if (keys.every(Boolean)) return keys;
+    const bridge = nativeBridge();
+    if (bridge?.requestManualPaperContracts?.(expiry)) {
+        for (let i = 0; i < 50; i++) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            const result = readNativeJson('getManualPaperContracts', {}, expiry);
+            if (result.queued) continue;
+            keys = resolve(result);
+            if (keys.every(Boolean)) return keys;
+            break;
+        }
+    }
+    throw Error('These Bank Nifty contracts could not be verified. Check the listed expiry and strikes, or connect to Upstox to load this expiry.');
+}
+
+const MANUAL_ENTRY_PENDING_KEY = 'manual_paper_entry_pending_v1';
+
+function pendingManualEntry() {
+    const raw = localStorage.getItem(MANUAL_ENTRY_PENDING_KEY);
+    return raw ? JSON.parse(raw) : null;
+}
+
+function showManualEntryPending(pending) {
+    const el = document.getElementById('mt-pending');
+    if (el) el.hidden = !pending;
+}
+
+function clearManualPaperFills() {
+    for (const id of ['mt-buy-key', 'mt-sell-key', 'mt-buy', 'mt-sell', 'mt-buy-ltp', 'mt-sell-ltp', 'mt-stop', 'mt-target', 'mt-reason']) {
+        const field = document.getElementById(id);
+        if (field) field.value = '';
+    }
+}
+
+async function finishManualEntry(pending, retry = false) {
+    const trade = pending.trade;
+    const uid = trade.entry_snapshot.manual_entry_uid;
+    const result = retry ? await DB.saveManualEntry(trade) : await DB.readManualEntry(uid);
+    if (result.row) {
+        trade.id = result.row.id;
+        // A received close or a local close marker must never reopen the trade.
+        if (result.row.status === 'OPEN') {
+            const ack = addOpenTradeToState(trade);
+            if (!ack.ok && !OPEN_TRADE_FINAL_REFUSALS.has(ack.outcome)) return false;
+        }
+        localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+        showManualEntryPending(false);
+        return true;
+    }
+    return false;
+}
+
+async function resolvePendingManualEntry(retry = false) {
+    if (STATE.manualPaperSaving) return;
+    let pending;
+    try { pending = pendingManualEntry(); } catch (_) { return; }
+    showManualEntryPending(!!pending);
+    if (!pending) return;
+    STATE.manualPaperSaving = true;
+    try {
+        // Automatic recovery performs readback only. Explicit retries reuse the same immutable entry.
+        const saved = await finishManualEntry(pending, retry);
+        if (saved) {
+            clearManualPaperFills();
+            if (!readNativeJson('getServiceStatus', {}).running) startWatchLoop();
+            renderAll();
+        }
+        if (retry) alert(saved ? 'The Paper entry has been reconciled. Check Positions and history.' :
+            'The cloud result is still unconfirmed. Use Check or retry for this same entry.');
+    } catch (error) {
+        if (retry) alert('Could not check this entry. ' + (error.message || String(error)));
+    } finally { STATE.manualPaperSaving = false; }
+}
+
 async function logManualTrade() {
     if (STATE.manualPaperSaving) return;
+    STATE.manualPaperSaving = true;
     const value = id => (document.getElementById(id)?.value || '').trim();
     try {
-        const expiry = value('mt-expiry') || STATE.bnfExpiry || readNativeJson('getBnfChain', {}).expiry || '';
-        const lots = Number(value('mt-lots'));
-        const lot = readNativeJson('resolveManualPaperLot', null, expiry, lots);
+        if (pendingManualEntry()) {
+            showManualEntryPending(true);
+            throw Error('An earlier Paper entry is awaiting cloud confirmation. Use Check or retry for that entry.');
+        }
         const chain = readNativeJson('getBnfChain', {});
-        const option = ['LONG_CE','BEAR_CALL','BULL_CALL'].includes(value('mt-type')) ? 'CE' : 'PE';
-        const trade = buildManualPaperTrade({type:value('mt-type'),expiry,lots,
-            buyStrike:Number(value('mt-buy')),buyPrice:Number(value('mt-buy-ltp')),buyKey:manualPaperContractKey(chain,expiry,Number(value('mt-buy')),option,value('mt-buy-key')),
-            sellStrike:Number(value('mt-sell')),sellPrice:Number(value('mt-sell-ltp')),sellKey:value('mt-type').startsWith('LONG_') ? '' : manualPaperContractKey(chain,expiry,Number(value('mt-sell')),option,value('mt-sell-key')),
-            stop:Number(value('mt-stop')),target:Number(value('mt-target')),reason:value('mt-reason')},lot);
+        const expiry = value('mt-expiry');
+        const lots = Number(value('mt-lots'));
+        validateManualPaperInputs(expiry, lots);
+        const lot = readNativeJson('resolveManualPaperLot', null, expiry, lots);
+        const type = value('mt-type');
+        const option = ['LONG_CE', 'BEAR_CALL', 'BULL_CALL'].includes(type) ? 'CE' : 'PE';
+        const input = { type, expiry, lots, buyStrike: Number(value('mt-buy')), buyPrice: Number(value('mt-buy-ltp')),
+            sellStrike: Number(value('mt-sell')), sellPrice: Number(value('mt-sell-ltp')),
+            stop: Number(value('mt-stop')), target: Number(value('mt-target')), reason: value('mt-reason') };
+        // Validate form and lot before doing any network lookup. These probe keys are never persisted.
+        buildManualPaperTrade({ ...input, buyKey: 'NSE_FO|buy', sellKey: 'NSE_FO|sell' }, lot);
+        const legs = [{ strike: input.buyStrike, type: option, key: value('mt-buy-key') }];
+        if (!type.startsWith('LONG_')) legs.push({ strike: input.sellStrike, type: option, key: value('mt-sell-key') });
+        const [buyKey, sellKey] = await resolveManualPaperKeys(chain, expiry, legs);
+        const trade = buildManualPaperTrade({ ...input, buyKey, sellKey }, lot);
         const poll = readNativeJson('getLatestPoll', {});
         attachManualPaperContext(trade,{poll,chain,baseline:readNativeJson('getBaseline', {}),
             analysis:typeof bd === 'object' && bd ? bd : {},breadth:readNativeJson('getBnfBreadth', {}),
@@ -5019,10 +5162,41 @@ async function logManualTrade() {
         const previousClose = readVixPreviousCloseAttribution(poll?.vix);
         Object.assign(trade.entry_snapshot, previousClose);
         if (!canPaperTrade('BNF')) throw Error('Paper trade limit reached for BNF (max ' + paperTradeCapacity('BNF').limit + '). Close one first.');
-        STATE.manualPaperSaving = true;
-        const saved = await DB.insertTrade(trade);
-        if (saved) { trade.id=saved.id; presentCloudSavedEntry(trade); }
-        else if (!saveOfflinePaperEntry(trade)) return;
+        if (navigator.onLine === false || !DB.supabase) {
+            if (!saveOfflinePaperEntry(trade)) return;
+        } else {
+            const uuid = crypto.getRandomValues(new Uint8Array(16));
+            uuid[6] = (uuid[6] & 15) | 64;
+            uuid[8] = (uuid[8] & 63) | 128;
+            trade.entry_snapshot.manual_entry_uid = Array.from(uuid, b => b.toString(16).padStart(2, '0')).join('')
+                .replace(/^(........)(....)(....)(....)/, '$1-$2-$3-$4-');
+            const pending = { trade };
+            // Write the exact intent before attempting the network call. If storage fails, no insert is sent.
+            localStorage.setItem(MANUAL_ENTRY_PENDING_KEY, JSON.stringify(pending));
+            const result = await DB.saveManualEntry(trade);
+            if (result.unavailable) {
+                localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+                if (!saveOfflinePaperEntry(trade)) return;
+            } else {
+                if (result.rejected) {
+                    localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+                    throw Error('Supabase rejected the Paper entry (' + result.rejected + ').');
+                }
+                if (result.row?.status === 'OPEN') {
+                    trade.id = result.row.id;
+                    const ack = presentCloudSavedEntry(trade);
+                    if (ack.ok || OPEN_TRADE_FINAL_REFUSALS.has(ack.outcome)) {
+                        localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+                    }
+                } else if (result.row?.status === 'CLOSED') {
+                    localStorage.removeItem(MANUAL_ENTRY_PENDING_KEY);
+                } else {
+                    alert('Cloud confirmation is pending. Use Check or retry for this entry so a second position is not created.');
+                }
+                showManualEntryPending(!!pendingManualEntry());
+            }
+        }
+        if (!pendingManualEntry()) clearManualPaperFills();
         if (!readNativeJson('getServiceStatus', {}).running) startWatchLoop();
     } catch (error) { alert('Paper trade was not logged: ' + (error.message || String(error))); }
     finally { STATE.manualPaperSaving = false; }
@@ -5215,9 +5389,11 @@ async function closeTrade(tradeId, exitReason) {
     const paperPnl = isPaper ? buildPaperPnlBreakdown(closeContext) : null;
     const netClosePnl = isPaper ? paperPnl.netIfClosedNow : null;
     const displayClosePnl = isPaper && netClosePnl !== null ? netClosePnl : grossClosePnl;
+    const contractLabel = /^LONG_(CE|PE)$/.test(trade.strategy_type)
+        ? `${trade.buy_strike} ${trade.buy_type}` : String(trade.sell_strike ?? '');
     const confirmMsg = isPaper
-        ? `${prefix}: Close ${trade.index_key} ${friendlyType(trade.strategy_type)} ${trade.sell_strike}?\nGross MTM: ${moneyOrUnavailable(paperPnl.grossMtm)}\nEst. round-trip cost: ${moneyOrUnavailable(paperPnl.estimatedRoundTripCost)}\nNet if closed now: ${moneyOrUnavailable(paperPnl.netIfClosedNow)}${paperCloseQuote?.close_quote_quality === 'DEGRADED' ? `\n⚠️ DEGRADED close quote (still invalid after one refresh): ${paperCloseQuote.close_quote_degraded_reason}` : ''}`
-        : `${prefix}: Close ${trade.index_key} ${friendlyType(trade.strategy_type)} ${trade.sell_strike}?\nP&L: ₹${trade.current_pnl ?? 'unknown'}`;
+        ? `${prefix}: Close ${trade.index_key} ${friendlyType(trade.strategy_type)} ${contractLabel}?\nGross MTM: ${moneyOrUnavailable(paperPnl.grossMtm)}\nEst. round-trip cost: ${moneyOrUnavailable(paperPnl.estimatedRoundTripCost)}\nNet if closed now: ${moneyOrUnavailable(paperPnl.netIfClosedNow)}${paperCloseQuote?.close_quote_quality === 'DEGRADED' ? `\n⚠️ DEGRADED close quote (still invalid after one refresh): ${paperCloseQuote.close_quote_degraded_reason}` : ''}`
+        : `${prefix}: Close ${trade.index_key} ${friendlyType(trade.strategy_type)} ${contractLabel}?\nP&L: ₹${trade.current_pnl ?? 'unknown'}`;
     if (!confirm(confirmMsg)) return;
 
     if (isPaper && Date.now() >= Number(paperCloseQuote?.expires_at_ms || 0)) {
@@ -5445,7 +5621,7 @@ async function closeTrade(tradeId, exitReason) {
 
         addNotificationLog(
             `${prefix} Trade Closed`,
-            `${trade.index_key} ${friendlyType(trade.strategy_type)} ${trade.sell_strike} ${trade.trade_mode ? `[${trade.trade_mode}]` : ''} ${isPaper ? `Gross closed: ₹${grossClosePnl}; net: ${netClosePnl === null ? 'unavailable' : `₹${netClosePnl}`} (cost ${paperPnl.estimatedRoundTripCost === null ? 'unavailable' : `₹${paperPnl.estimatedRoundTripCost}`}).` : `P&L: ₹${trade.current_pnl}.`}${holdDuration ? ` Held: ${holdDuration}.` : ''} Reason: ${exitReason || 'Manual'}`,
+            `${trade.index_key} ${friendlyType(trade.strategy_type)} ${contractLabel} ${trade.trade_mode ? `[${trade.trade_mode}]` : ''} ${isPaper ? `Gross closed: ₹${grossClosePnl}; net: ${netClosePnl === null ? 'unavailable' : `₹${netClosePnl}`} (cost ${paperPnl.estimatedRoundTripCost === null ? 'unavailable' : `₹${paperPnl.estimatedRoundTripCost}`}).` : `P&L: ₹${trade.current_pnl}.`}${holdDuration ? ` Held: ${holdDuration}.` : ''} Reason: ${exitReason || 'Manual'}`,
             displayClosePnl >= 0 ? 'entry' : 'urgent'
         );
 
@@ -5613,29 +5789,67 @@ function bnfPaperFollowClose(planId, tries = 0) {
     const c = bnfPaperCardView();
     const pos = c && (c.positions || []).find(p => p.plan_id === planId);
     renderBnfPaperCard();
-    bnfRefreshPositionStatus(c);
+    bnfRefreshPositionStatus(c, !!pos && ['CLOSED', 'SETTLED'].includes(pos.status) && pos.close_confirmation !== 'PENDING');
     if ((!pos || /^(OPEN|EXIT_PENDING)$/.test(String(pos.status)) || (pos.status === 'CLOSED' && pos.close_confirmation === 'PENDING')) && tries < 40) setTimeout(() => bnfPaperFollowClose(planId, tries + 1), 1500);
 }
 
-function bnfRefreshPositionStatus(c = bnfPaperCardView()) {
+function bnfRefreshPositionStatus(c = bnfPaperCardView(), refreshMarket = true) {
     const managed = document.getElementById('bnf-managed-positions');
     if (managed && !(managed.contains(document.activeElement) && document.activeElement.matches('input, textarea, select'))) managed.innerHTML = bnfPositionCards(c);
     renderFooter();
-    renderTicker();
-    renderMarket();
+    if (refreshMarket) {
+        const openDetails = captureOpenDetailsState();
+        renderTicker();
+        renderMarket();
+        restoreOpenDetailsState(openDetails);
+    }
 }
 
 function bnfPaperSubmitSettlement(expiry, button) {
     const form = button?.closest('.bnfp-settlement-form');
-    const v = parseFloat(form?.querySelector('[data-settle-value]')?.value);
+    const v = Number(form?.querySelector('[data-settle-value]')?.value);
     const ref = (form?.querySelector('[data-settle-reference]')?.value || '').trim();
     const bridge = nativeBridge();
-    if (!Number.isFinite(v) || v <= 0 || !ref || !expiry || !bridge || typeof bridge.setBnfPaperSettlementValue !== 'function') { alert('Enter the official settlement value and its NSE source reference.'); return; }
-    if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '? It will be booked once.')) return;
-    const res = safeParseNB(bridge.setBnfPaperSettlementValue(String(expiry), v, ref), null) || {};
-    STATE.bnfPaperLastTap = { decision_id: '', status: (res.queued || res.stored) ? 'SETTLEMENT_VALUE_QUEUED_BOOKED_BY_NEXT_POLL' : 'SETTLEMENT_VALUE_NOT_STORED', reason: res.status || res.reason || null };
-    renderBnfPaperCard();
-    bnfRefreshPositionStatus();
+    if (STATE.bnfSettlementInFlight?.[expiry] || button?.disabled) return;
+    if (!Number.isFinite(v) || v <= 0 || !ref || !/^\d{4}-\d{2}-\d{2}$/.test(expiry) ||
+        typeof bridge?.getBnfPaperSettlementResult !== 'function') {
+        alert('Enter the official settlement value and its NSE source reference in the updated Android app.');
+        return;
+    }
+    if (!confirm('Record ' + v + ' as the official settlement value for ' + expiry + '?')) return;
+    const res = readNativeJson('setBnfPaperSettlementValue', {}, expiry, v, ref);
+    if (!res.queued) {
+        alert('Settlement value was not queued. ' + (res.reason || 'Try again.'));
+        return;
+    }
+    STATE.bnfSettlementInFlight ||= {};
+    STATE.bnfSettlementInFlight[expiry] = true;
+    button.disabled = true;
+    button.textContent = 'Recording…';
+    bnfPaperFollowSettlement(expiry, button);
+}
+
+function bnfPaperFollowSettlement(expiry, button, tries = 0) {
+    const res = readNativeJson('getBnfPaperSettlementResult', {}, expiry);
+    if (res.queued && tries < 40) {
+        setTimeout(() => bnfPaperFollowSettlement(expiry, button, tries + 1), 1000);
+        return;
+    }
+    delete STATE.bnfSettlementInFlight[expiry];
+    button.disabled = false;
+    button.textContent = 'Record official value';
+    const messages = {
+        STORED: 'Official settlement value recorded. Booking runs on the next poll.',
+        ALREADY_RECORDED: 'This official settlement value was already recorded.',
+        DISCREPANCY_RECORDED_ORIGINAL_KEPT: 'The submitted value differs from the recorded value. The original was retained.'
+    };
+    const message = messages[res.status] || ('Settlement recording unconfirmed. ' + (res.reason || 'Check again shortly.'));
+    STATE.bnfPaperLastTap = { decision_id: '', status: message, reason: null };
+    if (messages[res.status]) {
+        renderBnfPaperCard();
+        bnfRefreshPositionStatus();
+    }
+    alert(message);
 }
 
 function bnfPaperParseField(id, label, errors, { allowZero = true } = {}) {
@@ -5823,10 +6037,7 @@ function renderBnfPaperCard() {
         body = `<div style="margin-top:4px;font-weight:600">SETTLEMENT · awaiting the exchange's official final value</div>
             <div style="font-size:12px;margin-top:2px">${e(pend.mode === 'HOLD_BY_DECISION' ? 'Held to settlement by a verified decision.' : 'The position was not exited before 15:30 and settles at the official value.')}
             Nothing is booked until the official value is entered; no price is estimated.</div>
-            <div class="bnfp-settlement-form" style="font-size:12px;margin-top:6px">Official settlement value (from NSE's publication):
-            <input data-settle-value type="number" step="any" style="width:120px;margin-left:6px">
-            <input data-settle-reference type="text" placeholder="source / reference" style="width:140px;margin-left:6px">
-            <button onclick="bnfPaperSubmitSettlement(${JSON.stringify(String((c.positions || []).find(p => /SETTLEMENT/.test(p.status))?.expiry || '')).replace(/"/g, '&quot;')}, this)" style="margin-left:6px;padding:3px 10px;font-size:12px;border:1px solid #0ea5e9;background:transparent;color:#0ea5e9;border-radius:6px">Record</button></div>`;
+            ${bnfSettlementForm(String((c.positions || []).find(p => /SETTLEMENT/.test(p.status))?.expiry || ''))}`;
     } else if (c.state === 'HOLD' || c.state === 'EXIT') {
         body = `<div style="margin-top:4px;font-weight:600">${e(c.state)}${c.state_reason ? ' · ' + e(bnfReasonText(c.state_reason)) : ''}</div>`;
     } else if (c.action === 'ENTER') {
@@ -6257,7 +6468,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1426 };
+const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1427 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -9389,7 +9600,7 @@ function renderTradeCard(t, isPaper) {
             <span class="pos-strikes">${/^LONG_(CE|PE)$/.test(t.strategy_type) ? `${escapeHtml(String(t.buy_strike))} ${escapeHtml(t.buy_type)}` : `${t.sell_strike}/${t.buy_strike} W:${t.width}`}</span>
         </div>
         <div class="pos-timing">${t.entry_date ? `⏱ ${entryDateShort} ${entryTime} · ${elapsed} ago` : ''}</div>
-        ${t.entry_snapshot?.owner_exit_plan ? `<div class="brain-detail">Owner exit plan · stop close premium ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.stop_close_premium))} · target ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.target_close_premium))}<br>${escapeHtml(t.entry_snapshot.owner_exit_plan.reason)}</div>` : ''}
+        ${t.entry_snapshot?.owner_exit_plan ? `<div class="brain-detail">Owner exit plan · ${t.entry_snapshot.manual_paper_contract_version === 1 ? 'alerts on verified quotes, close manually' : 'reference only'} · stop close premium ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.stop_close_premium))} · target ${escapeHtml(String(t.entry_snapshot.owner_exit_plan.target_close_premium))}<br>${escapeHtml(t.entry_snapshot.owner_exit_plan.reason)}</div>` : ''}
         <div class="pos-pnl ${pnlClass}">
             ${isPaper ? 'Net If Closed Now' : 'P&L'}: ${moneyOrUnavailable(headlinePnl)}
             ${asFiniteNumber(t.peak_pnl) > 0 ? `<span class="pos-peak">(gross peak ₹${localeNumberOrFallback(t.peak_pnl)})</span>` : ''}
@@ -9402,7 +9613,8 @@ function renderTradeCard(t, isPaper) {
         <div class="control-section">
             ${t.max_profit || t.max_loss ? `<div style="display:flex;justify-content:space-between;font-size:11px;padding:4px 0;border-bottom:1px solid var(--border)">
                 <span style="color:var(--green)">🎯 Max: ${t.strategy_type === 'LONG_CE' && t.max_profit == null ? 'Unbounded' : '₹' + localeNumberOrFallback(t.max_profit, 'unavailable')}</span>
-                <span style="color:var(--text-muted)">${isPaper ? 'Net' : 'P&L'}: ${t.max_profit > 0 && headlinePnlNum !== null ? `${Math.round(headlinePnlNum / t.max_profit * 100)}%` : '--'} of max</span>
+                ${!/^LONG_(CE|PE)$/.test(t.strategy_type) && t.max_profit > 0 && headlinePnlNum !== null
+                    ? `<span style="color:var(--text-muted)">${isPaper ? 'Net' : 'P&L'}: ${Math.round(headlinePnlNum / t.max_profit * 100)}% of max</span>` : ''}
                 <span style="color:var(--danger)">🛑 Loss: ₹${localeNumberOrFallback(t.max_loss, '0')}</span>
             </div>` : ''}
             <div class="env-row">
@@ -9596,8 +9808,24 @@ function renderPosition(snapshot = null) {
         }
     }
 
+    let list = document.getElementById('position-live-list');
+    if (!list) {
+        el.innerHTML = '<div id="position-live-list"></div>' + manualPaperFormHtml();
+        list = document.getElementById('position-live-list');
+        try { showManualEntryPending(!!pendingManualEntry()); } catch (_) {}
+    }
+    const expiryInput = document.getElementById('mt-expiry');
+    if (expiryInput && !expiryInput.value && expiryInput !== document.activeElement) {
+        expiryInput.value = STATE.bnfExpiry || '';
+    }
+    if (!list.contains(document.activeElement) || !document.activeElement?.matches('input, textarea, select')) {
+        list.innerHTML = html;
+    }
+}
+
+function manualPaperFormHtml() {
     // ═══ MANUAL TRADE FORM — collapsible ═══
-    html += `
+    return `
     <details style="margin-top:12px">
         <summary class="env-section-title" style="cursor:pointer;user-select:none;">📝 Log Manual Trade ▸</summary>
         <div class="input-grid">
@@ -9647,11 +9875,13 @@ function renderPosition(snapshot = null) {
             <div class="input-group"><label>Target close premium (points)</label><input id="mt-target" class="input-field" type="number" min="0" step="any"></div>
             <div class="input-group"><label>Reason and exit plan</label><textarea id="mt-reason" class="input-field"></textarea></div>
         </div>
-        <div class="brain-detail">Records your Paper fill and exit plan. Prices are owner-entered. The dated NSE lot is checked by the app. Close now requires fresh quotes.</div>
+        <div class="brain-detail">Records your Paper fill and exit levels. The app verifies the contract and dated lot. Exit alerts use verified executable quotes. You control when to close.</div>
         <button class="btn-primary" onclick="logManualTrade()" style="margin-top:8px">📌 Log Trade</button>
+        <div id="mt-pending" hidden>Cloud confirmation pending.
+            <button class="btn-paper" onclick="resolvePendingManualEntry(true)">Check or retry this entry</button>
+        </div>
     </details>`;
 
-    el.innerHTML = html;
 }
 
 // b508: terminal attempt failures stay visible even when retry flags have not synced yet.
@@ -11176,6 +11406,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     initTheme(cloudConfig);
     try { await loadOpenTrade(); } catch (e) { console.warn('[boot] loadOpenTrade failed:', e); }
+    void resolvePendingManualEntry();
     try { await loadApprovedBranchProposals(true); } catch (e) { console.warn('[boot] loadApprovedBranchProposals failed:', e.message); }
     // Boot-time signal-accuracy fetch retired with afternoon positioning.
 
@@ -11325,6 +11556,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // Commands native did not acknowledge are re-sent first, so the adoption below reads the resulting native truth.
                 retryPendingNativeOpenCommands();
                 adoptNativeOpenTrades('resume');
+                void resolvePendingManualEntry();
                 // b118: Re-restore global direction on resume — STATE resets on background kill
                 try {
                     const freshConfig = await DB.getConfig('global_direction');
@@ -11488,7 +11720,8 @@ function bnfPositionCards(c) {
     return (active.length ? renderRows(active) : '<div class="empty-state">No active managed BNF Paper positions</div>') + (closed.length ? `<details><summary>Closed managed positions (${closed.length})</summary>${renderRows(closed)}</details>` : '');
 }
 function bnfSettlementForm(expiry) {
-    return `<div class="bnfp-settlement-form"><div class="brain-detail">Enter the official NSE final settlement value and source reference.</div><input data-settle-value class="input-field" type="number" placeholder="Official settlement value"><input data-settle-reference class="input-field" placeholder="NSE source reference"><button class="btn-paper" onclick="bnfPaperSubmitSettlement('${escapeHtml(expiry)}', this)">Record official value</button></div>`;
+    const disabled = STATE.bnfSettlementInFlight?.[expiry] ? ' disabled' : '';
+    return `<div class="bnfp-settlement-form"><div class="brain-detail">Enter the official NSE final settlement value and source reference.</div><input data-settle-value class="input-field" type="number" placeholder="Official settlement value"><input data-settle-reference class="input-field" placeholder="NSE source reference"><button class="btn-paper"${disabled} onclick="bnfPaperSubmitSettlement('${escapeHtml(expiry)}', this)">Record official value</button></div>`;
 }
 function bnfRefusalHtml(c) {
     const e = escapeHtml;

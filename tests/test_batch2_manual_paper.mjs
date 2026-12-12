@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {fn} from './b560_projection_harness.mjs';
 const context=vm.createContext({Date,Number,Error});
-vm.runInContext(fn('manualPaperContractKey') + fn('buildManualPaperTrade') + fn('attachManualPaperContext'),context);
+vm.runInContext(fn('validateManualPaperInputs') + fn('manualPaperContractKey') + fn('buildManualPaperTrade') + fn('attachManualPaperContext'),context);
 const input=()=>({type:'LONG_CE',expiry:'2026-12-29',lots:2,buyStrike:64000,buyPrice:100,buyKey:'NSE_FO|123',sellStrike:63500,sellPrice:150,sellKey:'NSE_FO|456',stop:80,target:140,reason:'Owner thesis'});
 const lot=()=>({resolved:true,expiry:'2026-12-29',number_of_lots:2,contract_lot_size:30,quantity_units:60,lot_source:'dated rule'});
 test('CALL and PUT record one long leg with bounded debit and exact quantity',()=>{
@@ -27,7 +27,7 @@ test('all hedged spreads preserve correct side, premium, width and planned exits
  }
 });
 test('invalid or mismatched contract inputs cannot create a trade',()=>{
- for(const patch of [{type:'SELL_CE'},{buyPrice:Infinity},{buyPrice:-1},{buyStrike:0},{lots:0},{lots:1.5},
+ for(const patch of [{type:'SELL_CE'},{buyPrice:Infinity},{buyPrice:-1},{buyStrike:0},{buyStrike:64000.5},{lots:0},{lots:1.5},
   {expiry:'2026-02-30'},{stop:120},{target:90},{reason:''},{buyKey:'wrong'},{type:'BEAR_CALL',buyStrike:63000}]){
   assert.throws(()=>context.buildManualPaperTrade({...input(),...patch},lot()));
  }
@@ -38,13 +38,13 @@ test('invalid or mismatched contract inputs cannot create a trade',()=>{
 test('cached contract keys are used only for the exact BNF expiry and strike',()=>{
  const chain={strikes:{64000:{CE:{instrument_key:'NSE_FO|123',contract_expiry:'2026-12-29',underlying_key:'NSE_INDEX|Nifty Bank'}}}};
  assert.equal(context.manualPaperContractKey(chain,'2026-12-29',64000,'CE'),'NSE_FO|123');
- assert.equal(context.manualPaperContractKey(chain,'2027-01-26',64000,'CE'),'');
+ assert.equal(context.manualPaperContractKey(chain,'2027-01-26',64000,'CE','NSE_FO|123'),'');
  assert.equal(context.manualPaperContractKey(chain,'2026-12-29',63500,'CE'),'');
  assert.equal(context.manualPaperContractKey(chain,'2026-12-29',64000,'PE'),'');
  assert.throws(()=>context.manualPaperContractKey(chain,'2026-12-29',64000,'CE','NSE_FO|wrong'));
  chain.strikes[64000].CE.underlying_key='NSE_INDEX|Nifty 50';
  assert.equal(context.manualPaperContractKey(chain,'2026-12-29',64000,'CE'),'');
- assert.equal(context.manualPaperContractKey({},'2026-12-29',64000,'CE','NSE_FO|owner'),'NSE_FO|owner');
+ assert.equal(context.manualPaperContractKey({},'2026-12-29',64000,'CE','NSE_FO|owner'),'');
 });
 
 test('market context survives manual save without replacing fill and quantity authority',()=>{

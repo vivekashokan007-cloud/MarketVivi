@@ -50,9 +50,9 @@ test('every rendered structure pairs BUY legs with SELL legs (no single long leg
 });
 
 test('retired advice renderers remain free of single-leg recommendations', () => {
-  for (const name of ['renderBrainInsights', 'renderIndexAuthorityPanels']) {
+  for (const name of ['renderBrainInsights', 'renderIndexAuthorityPanels', 'renderBnfPaperCard']) {
     const begin = src.indexOf('function ' + name + '(');
-    if (begin < 0) continue;
+    assert.ok(begin >= 0, 'missing advice renderer ' + name);
     const body = src.slice(begin, src.indexOf('\n}\n', begin) + 3);
     assert.equal(SINGLE.test(body), false, name);
   }
