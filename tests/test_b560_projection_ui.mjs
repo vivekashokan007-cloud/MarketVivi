@@ -37,8 +37,11 @@ test('sandbox and relay configuration remain reachable with saved URL and unchan
 });
 test('recent checkpoint does not conceal newer pending writes or an error',()=>{
  const {context}=projection();
- const h=context.bnfCloudStatusText({state:'LOCAL_CHANGES_PENDING_UPLOAD',revision:442,verified_at:'11:47 IST',last_error:'offline'});
+ const h=context.bnfCloudStatusText({state:'LOCAL_CHANGES_PENDING_UPLOAD',revision:442,verified_at:'11:47 IST',last_error:'offline',
+   checkpoint_live_bytes:2*1048576,checkpoint_archive_bytes:5*1048576});
  assert.match(h,/rev 442/);assert.match(h,/newer data may remain/);assert.match(h,/offline/);
+ assert.match(h,/Live backup: 2\.0 MiB/);assert.match(h,/Retained archive: 5\.0 MiB/);
+ assert.doesNotMatch(context.bnfCloudStatusText({revision:442}),/NaN|Live backup|Retained archive/);
 });
 test('breadth comes from coverage data and displays fractional weights as percent',()=>{
  const {context}=projection();const h=context.bnfBreadthLabel({considered:13,universeCount:14,coverageWeight:.948,weights_as_of:'2026-11-30'});

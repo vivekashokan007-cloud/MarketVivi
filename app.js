@@ -11572,10 +11572,12 @@ function bnfConnectionsHtml() {
 }
 function bnfCloudStatusText(s) {
     const checkpoint = s.revision > 0 ? `Last confirmed checkpoint: rev ${s.revision} · ${s.verified_at || 'time unavailable'}` : 'No confirmed cloud checkpoint';
+    const amounts = Number.isSafeInteger(s.checkpoint_live_bytes) && Number.isSafeInteger(s.checkpoint_archive_bytes)
+        ? ` · Live backup: ${(s.checkpoint_live_bytes / 1048576).toFixed(1)} MiB · Retained archive: ${(s.checkpoint_archive_bytes / 1048576).toFixed(1)} MiB` : '';
     const pending = s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint verified' :
         s.state === 'RECHECK_DEFERRED' ? 'Current data needs a recheck · open the app to resume' :
         `Current state: ${s.state || 'Unknown'} · newer data may remain on this phone`;
-    return `${checkpoint} · ${pending}${s.last_error ? ' · Error: ' + s.last_error : ''}`;
+    return `${checkpoint}${amounts} · ${pending}${s.last_error ? ' · Error: ' + s.last_error : ''}`;
 }
 
 function bnfBreadthLabel(breadth) {
