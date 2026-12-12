@@ -125,10 +125,11 @@ function loadPwa(native, { state = {}, db = {} } = {}) {
   const logs = []; const warns = [];
   const bridge = native.bridge();
   const base = {
-    JSON, Object, Array, Number, String, Math, Map, Set, Promise, Date, Symbol, Error,
+    JSON, Object, Array, Number, String, Boolean, Math, Map, Set, Promise, Date, Symbol, Error,
     console: { log() {}, warn: (...a) => warns.push(a.join(' ')), error() {} },
     STATE: Object.assign({ openTrades: [], _nativeMode: true }, state),
     NativeBridge: bridge, DB: db,
+    localStorage: { getItem: () => null }, navigator: { onLine: false },
     document: { visibilityState: 'visible', getElementById: () => null },
     addNotificationLog: (title, body, type) => logs.push({ title, body, type }),
     renderAll: () => {}, updateWatchStatusHint: () => {}, isEvRuleBTrade: () => false,
@@ -142,7 +143,10 @@ function loadPwa(native, { state = {}, db = {} } = {}) {
   vm.createContext(ctx);
   const code = [fn('nativeBridge'), fn('safeParseNB'), fn('readNativeJson'), fn('readNativeValue'), fn('mergeGrossPeak'), fn('mergeGrossTrough'),
     fn('currentOpenTrades'), fn('findOpenTradeById'), fn('ev12NativeOpenIds'), fn('ev12InstallOpen'), fn('openPositionsEmptyHtml'),
-    protocolRegion, fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
+    protocolRegion, fn('validateManualPaperInputs'), fn('manualPaperContractKey'),
+    fn('resolveManualPaperKeys', true), fn('showManualEntryPending'), fn('pendingManualEntry'),
+    "const MANUAL_ENTRY_PENDING_KEY = 'manual_paper_entry_pending_v1';",
+    fn('clearManualPaperFills'), fn('finishManualEntry', true), fn('resolvePendingManualEntry', true), fn('buildManualPaperTrade'), fn('attachManualPaperContext'), fn('logManualTrade', true), fn('loadOpenTrade', true)].join('\n');
   vm.runInContext(code, ctx);
   vm.runInContext(resumeSrc, ctx);
   return { ctx, base, native, logs, warns, bridge, resume: () => base.__resume(), STATE: base.STATE, run: (c) => vm.runInContext(c, ctx) };
@@ -355,10 +359,13 @@ test('an older native build without the commands: explicit entry/close fall back
 });
 
 test('boot offers rows from a non-native source as explicit entries (native refuses closed ids), never as a whole-list write', async () => {
-  const n = makeNative(); n.markers.add('closed'); n.cloudState = 'LOCAL';
+  const n = makeNative(); n.upsert(JSON.stringify(T('paper-local-1', { local_only: true })), false);
+  n.calls.length = 0; n.markers.add('closed'); n.cloudState = 'LOCAL';
   const p = loadPwa(n, { db: { getOpenTrades: async () => [T('k1'), T('closed')] } });
   await p.run('loadOpenTrade()');
-  assert.deepEqual(ids(n.list), ['k1']); assert.equal(n.calls.includes('setOpenTrades'), false);
+  assert.deepEqual(ids(n.list), ['paper-local-1', 'k1']);
+  assert.deepEqual(ids(p.STATE.openTrades), ['paper-local-1', 'k1']);
+  assert.equal(n.calls.includes('setOpenTrades'), false);
   assert.deepEqual(n.calls.filter(c => c === 'openTradeUpsert').length, 2);
 });
 
@@ -375,12 +382,17 @@ test('actual manual Paper entry only reports saved after an offline native ackno
   const makeView=()=>{
     const alerts=[], sounds=[];
     const p=loadPwa(n,{state:{bnfExpiry:'2026-12-29',tradeMode:'intraday'},db:{insertTrade:async()=>null}});
-    const entries={'mt-type':'BEAR_PUT','mt-index':'BNF','mt-sell':'45000','mt-buy':'45100','mt-sell-ltp':'95','mt-buy-ltp':'110'};
+    const entries={'mt-expiry':'2026-12-29','mt-type':'BEAR_PUT','mt-index':'BNF','mt-sell':'45000','mt-buy':'45100','mt-sell-ltp':'95','mt-buy-ltp':'110','mt-lots':'1','mt-stop':'10','mt-target':'30','mt-reason':'Owner test','mt-buy-key':'NSE_FO|1','mt-sell-key':'NSE_FO|2'};
     p.base.document.getElementById=k=>k==='mt-paper'?{checked:true}:entries[k]?{value:entries[k]}:null;
     Object.assign(p.base,{alert:x=>alerts.push(x),playSound:x=>sounds.push(x),switchTab:()=>{},
       C:{CREDIT_TYPES:[],BNF_LOT:30},bd:{},API:{minutesSinceOpen:()=>20},bnfNewEntryAllowed:()=>true,
       canPaperTrade:()=>true,parseFloat,readValidatedMorningFiiDii:()=>({}),readVixPreviousCloseAttribution:()=>({})});
     for(const k of ['getLatestPoll','getBaseline','getBnfChain','getBnfBreadth','getGlobalDirection'])p.bridge[k]=()=>'{}';
+    p.bridge.getBnfChain=()=>JSON.stringify({strikes:{
+      45100:{PE:{contract_expiry:'2026-12-29',underlying_key:'NSE_INDEX|Nifty Bank',instrument_key:'NSE_FO|1'}},
+      45000:{PE:{contract_expiry:'2026-12-29',underlying_key:'NSE_INDEX|Nifty Bank',instrument_key:'NSE_FO|2'}}
+    }});
+    p.bridge.resolveManualPaperLot=()=>JSON.stringify({resolved:true,expiry:'2026-12-29',number_of_lots:1,contract_lot_size:30,quantity_units:30});
     return {p,alerts,sounds};
   };
   n.failNext=['FAIL'];
