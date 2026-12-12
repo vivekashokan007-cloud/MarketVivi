@@ -11574,7 +11574,8 @@ function bnfCloudStatusText(s) {
     const checkpoint = s.revision > 0 ? `Last confirmed checkpoint: rev ${s.revision} · ${s.verified_at || 'time unavailable'}` : 'No confirmed cloud checkpoint';
     const amounts = Number.isSafeInteger(s.checkpoint_live_bytes) && Number.isSafeInteger(s.checkpoint_archive_bytes)
         ? ` · Live backup: ${(s.checkpoint_live_bytes / 1048576).toFixed(1)} MiB · Retained archive: ${(s.checkpoint_archive_bytes / 1048576).toFixed(1)} MiB` : '';
-    const pending = s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint verified' :
+    const pending = s.state === 'VERIFIED_CHECKPOINT' && !s.last_error && s.pending_files === 0 ? 'Checkpoint verified' :
+        s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint needs verification' :
         s.state === 'RECHECK_DEFERRED' ? 'Current data needs a recheck · open the app to resume' :
         `Current state: ${s.state || 'Unknown'} · newer data may remain on this phone`;
     return `${checkpoint}${amounts} · ${pending}${s.last_error ? ' · Error: ' + s.last_error : ''}`;
@@ -11618,7 +11619,8 @@ function startBnfValidityTimer() {
 
 function bnfCloudBadgeText(s) {
     const revision = s.revision > 0 ? `rev ${s.revision}` : 'no confirmed checkpoint';
-    const current = s.state === 'VERIFIED_CHECKPOINT' ? 'verified' :
+    const current = s.state === 'VERIFIED_CHECKPOINT' && !s.last_error && s.pending_files === 0 ? 'verified' :
+        s.state === 'VERIFIED_CHECKPOINT' ? 'verification pending' :
         s.state === 'RECHECK_DEFERRED' ? 'current data needs a recheck' :
         s.state === 'LOCAL_CHANGES_PENDING_UPLOAD' ? 'new local changes awaiting backup' : s.state || 'status unavailable';
     return `☁️ ${revision} · ${current}${s.last_error ? ' · ' + s.last_error : ''}`;

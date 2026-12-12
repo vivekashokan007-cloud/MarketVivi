@@ -17,7 +17,7 @@ function boot(initial, recovered) {
  const storage=new Storage(); Object.entries(initial).forEach(([k,v])=>storage.setItem(k,v));
  const saves=[]; const events={}; const badges={};
  const native={ cloudReadWeb:()=>JSON.stringify(recovered), cloudSaveWeb:s=>{saves.push(JSON.parse(s));return true;},
-   cloudRequestSync(){},cloudStatus:()=>JSON.stringify({state:'VERIFIED_CHECKPOINT',verified_at:'test'}) };
+   cloudRequestSync(){},cloudStatus:()=>JSON.stringify({state:'VERIFIED_CHECKPOINT',verified_at:'test',pending_files:0}) };
  const context={window:{AndroidBridge:native,localStorage:storage,addEventListener:(e,f)=>{events[e]=f;}},document:{
    addEventListener:(e,f)=>{events[e]=f;},getElementById:id=>badges[id]||null,
    createElement:()=>({style:{},setAttribute(){}}),body:{prepend:b=>{badges[b.id]=b;}}},setInterval(){}};
@@ -38,3 +38,17 @@ b=boot({mr2_theme:'old'},{}); assert.equal(b.storage.getItem('mr2_theme'),null);
 b.context.window.AndroidBridge.cloudSaveWeb=()=>false;
 b.storage.setItem('mr2_theme','unsent'); assert.equal(b.context.window.mrCloudCaptureError,true);
 console.log('PASS: first upgrade, restored and empty state, 351 trades, all storage mutations, secrets, failed capture and status');
+
+const statusStart=text.indexOf('function bnfCloudStatusText(');
+const statusHelper=text.slice(statusStart,text.indexOf('\n}\n',statusStart)+3);
+const labels={}; vm.runInNewContext(helper+statusHelper,labels);
+for (const last_error of ['', 'CLOUD_HTTP_503']) {
+  const s={revision:475,state:'VERIFIED_CHECKPOINT',pending_files:last_error?null:0,last_error};
+  if(last_error) {
+    assert.doesNotMatch(labels.bnfCloudBadgeText(s),/· verified/);
+    assert.doesNotMatch(labels.bnfCloudStatusText(s),/Checkpoint verified/);
+  } else assert.match(labels.bnfCloudBadgeText(s),/· verified/);
+}
+assert.match(labels.bnfCloudBadgeText({state:'RECHECK_DEFERRED'}),/recheck/);
+assert.match(labels.bnfCloudBadgeText({state:'LOCAL_CHANGES_PENDING_UPLOAD'}),/awaiting backup/);
+assert.match(labels.bnfCloudStatusText({checkpoint_live_bytes:1048576,checkpoint_archive_bytes:2097152}),/Live backup: 1.0 MiB · Retained archive: 2.0 MiB/);
