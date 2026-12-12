@@ -10629,14 +10629,22 @@ function b512SaveUiState() {
         if (typeof tab !== 'string' || !tab) return;
         let prev = {};
         try { prev = JSON.parse(localStorage.getItem(B512_UI_STATE_KEY) || '{}') || {}; } catch (e) { prev = {}; }
-        const scroll = (prev && prev.date === API.todayIST() && prev.scroll && typeof prev.scroll === 'object') ? prev.scroll : {};
+        const today = API.todayIST();
+        const scroll = (prev && prev.date === today && prev.scroll && typeof prev.scroll === 'object') ? { ...prev.scroll } : {};
         const y = (typeof window !== 'undefined') ? Number(window.scrollY || (document.scrollingElement || {}).scrollTop || 0) : 0;
         // b515: while the restored offset for this tab is still pending (content not rendered yet), the fresh page's
         // scroll 0 / clamped offset must not overwrite it.
         const pendingSame = b512PendingScroll && b512PendingScroll.tab === tab && b512PendingScroll.gen === b512NavGen;
         if (b512LastScrollTab === tab && !pendingSame) scroll[tab] = Math.max(0, Math.round(y));
         b512LastScrollTab = tab;
-        localStorage.setItem(B512_UI_STATE_KEY, JSON.stringify({ v: 1, tab, scroll, ts: Date.now(), date: API.todayIST() }));
+        const now = Date.now();
+        // Refresh occasionally to preserve the six-hour restore contract, but do not rewrite
+        // the large backed-up WebView preference on every no-op lifecycle event.
+        const age = now - Number(prev.ts);
+        if (prev.v === 1 && prev.date === today && prev.tab === tab &&
+            JSON.stringify(prev.scroll || {}) === JSON.stringify(scroll) &&
+            Number.isFinite(age) && age >= 0 && age < 15 * 60 * 1000) return;
+        localStorage.setItem(B512_UI_STATE_KEY, JSON.stringify({ v: 1, tab, scroll, ts: now, date: today }));
     } catch (e) { /* storage full / disabled: navigation state is best effort */ }
 }
 let b512LastScrollTab = null;
@@ -11564,7 +11572,9 @@ function bnfConnectionsHtml() {
 }
 function bnfCloudStatusText(s) {
     const checkpoint = s.revision > 0 ? `Last confirmed checkpoint: rev ${s.revision} · ${s.verified_at || 'time unavailable'}` : 'No confirmed cloud checkpoint';
-    const pending = s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint verified' : `Current state: ${s.state || 'Unknown'} · newer data may remain on this phone`;
+    const pending = s.state === 'VERIFIED_CHECKPOINT' ? 'Checkpoint verified' :
+        s.state === 'RECHECK_DEFERRED' ? 'Current data needs a recheck · open the app to resume' :
+        `Current state: ${s.state || 'Unknown'} · newer data may remain on this phone`;
     return `${checkpoint} · ${pending}${s.last_error ? ' · Error: ' + s.last_error : ''}`;
 }
 
@@ -11607,6 +11617,7 @@ function startBnfValidityTimer() {
 function bnfCloudBadgeText(s) {
     const revision = s.revision > 0 ? `rev ${s.revision}` : 'no confirmed checkpoint';
     const current = s.state === 'VERIFIED_CHECKPOINT' ? 'verified' :
+        s.state === 'RECHECK_DEFERRED' ? 'current data needs a recheck' :
         s.state === 'LOCAL_CHANGES_PENDING_UPLOAD' ? 'new local changes awaiting backup' : s.state || 'status unavailable';
     return `☁️ ${revision} · ${current}${s.last_error ? ' · ' + s.last_error : ''}`;
 }
