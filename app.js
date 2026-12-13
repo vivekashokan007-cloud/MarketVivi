@@ -1455,7 +1455,16 @@ const AUTH_ACCESS = {
     },
     isDisallowedClientSecret(token) {
         const t = String(token || '').trim();
-        return t.startsWith('sb_secret_') || t.includes('service_role');
+        if (t.startsWith('sb_secret_') || t.includes('service_role') || t.includes('supabase_admin')) return true;
+        const parts = t.split('.');
+        if (parts.length >= 2) {
+            try {
+                const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                const role = JSON.parse(atob(encoded + '='.repeat((4 - encoded.length % 4) % 4))).role;
+                return role === 'service_role' || role === 'supabase_admin';
+            } catch (_) { return true; }
+        }
+        return false;
     },
     clientOptions() {
         const jwt = this.getUserJwt();
@@ -1498,7 +1507,7 @@ const AUTH_ACCESS = {
             if (bridge?.legacyCloudWriteAsync) {
                 const reply = await nativeWrite(bridge, {
                     path: table + target.search, method: request.method,
-                    body: await request.clone().text(), prefer: request.headers.get('Prefer') || ''
+                    body: await request.clone().text(), prefer: request.headers.get('Prefer') || '', accept: request.headers.get('Accept') || 'application/json'
                 });
                 return new Response(reply.status === 204 ? null : reply.body, {
                     status: reply.status, headers: { 'Content-Type': 'application/json', 'Content-Range': reply.contentRange || '' }
@@ -1506,7 +1515,7 @@ const AUTH_ACCESS = {
             }
             const current = await client.auth.getSession();
             const session = current.data?.session;
-            if (current.error || !session?.access_token || AUTH_ACCESS.isDisallowedClientSecret(session.access_token)) {
+            if (current.error || !session?.user?.id || !session?.access_token || AUTH_ACCESS.isDisallowedClientSecret(session.access_token)) {
                 throw new Error('APP_SIGN_IN_REQUIRED_FOR_CLOUD_WRITE');
             }
             const send = token => transport(new Request(request.clone(), { headers: (() => {
