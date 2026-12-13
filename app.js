@@ -1455,7 +1455,16 @@ const AUTH_ACCESS = {
     },
     isDisallowedClientSecret(token) {
         const t = String(token || '').trim();
-        return t.startsWith('sb_secret_') || t.includes('service_role');
+        if (t.startsWith('sb_secret_') || t.includes('service_role') || t.includes('supabase_admin')) return true;
+        const parts = t.split('.');
+        if (parts.length >= 2) {
+            try {
+                const encoded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                const role = JSON.parse(atob(encoded + '='.repeat((4 - encoded.length % 4) % 4))).role;
+                return role === 'service_role' || role === 'supabase_admin';
+            } catch (_) { return true; }
+        }
+        return false;
     },
     clientOptions() {
         const jwt = this.getUserJwt();
@@ -1466,7 +1475,65 @@ const AUTH_ACCESS = {
     },
     createClient(url, anonKey) {
         if (!window.supabase?.createClient) return null;
-        return window.supabase.createClient(url, anonKey, this.clientOptions());
+        const options = this.clientOptions();
+        const transport = (...args) => globalThis.fetch(...args);
+        let client;
+        const pending = new Map();
+        window.onLegacyCloudWriteResult = (id, raw) => {
+            const waiter = pending.get(id); if (!waiter) return;
+            pending.delete(id); clearTimeout(waiter.timer);
+            try { waiter.resolve(JSON.parse(raw)); } catch (_) { waiter.reject(new Error('CLOUD_WRITE_RESULT_INVALID')); }
+        };
+        const nativeWrite = (bridge, body) => new Promise((resolve, reject) => {
+            const id = 'cloud_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+            const timer = setTimeout(() => { pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_TIMEOUT')); }, 60000);
+            pending.set(id, { resolve, reject, timer });
+            try {
+                if (!bridge.legacyCloudWriteAsync(id, JSON.stringify(body))) {
+                    clearTimeout(timer); pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_RETRY'));
+                }
+            } catch (_) { clearTimeout(timer); pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_RETRY')); }
+        });
+        const authenticatedFetch = async (input, init) => {
+            const request = new Request(input, init);
+            const target = new URL(request.url);
+            const own = new URL(url);
+            const table = target.pathname.replace(/^\/rest\/v1\//, '');
+            const write = ['POST', 'PATCH', 'DELETE', 'PUT'].includes(request.method);
+            if (target.origin !== own.origin || !write || !['app_config', 'trades_v2', 'ml_decisions'].includes(table)) {
+                return transport(request);
+            }
+            const bridge = typeof nativeBridge === 'function' ? nativeBridge() : null;
+            if (bridge?.legacyCloudWriteAsync) {
+                const reply = await nativeWrite(bridge, {
+                    path: table + target.search, method: request.method,
+                    body: await request.clone().text(), prefer: request.headers.get('Prefer') || '', accept: request.headers.get('Accept') || 'application/json'
+                });
+                return new Response(reply.status === 204 ? null : reply.body, {
+                    status: reply.status, headers: { 'Content-Type': 'application/json', 'Content-Range': reply.contentRange || '' }
+                });
+            }
+            const current = await client.auth.getSession();
+            const session = current.data?.session;
+            if (current.error || !session?.user?.id || !session?.access_token || AUTH_ACCESS.isDisallowedClientSecret(session.access_token)) {
+                throw new Error('APP_SIGN_IN_REQUIRED_FOR_CLOUD_WRITE');
+            }
+            const send = token => transport(new Request(request.clone(), { headers: (() => {
+                const headers = new Headers(request.headers); headers.set('Authorization', 'Bearer ' + token); return headers;
+            })() }));
+            let response = await send(session.access_token);
+            if (response.status === 401) {
+                const refreshed = await client.auth.refreshSession();
+                const next = refreshed.data?.session;
+                if (refreshed.error || !next?.access_token || next.user?.id !== session.user?.id ||
+                    AUTH_ACCESS.isDisallowedClientSecret(next.access_token)) throw new Error('CLOUD_SESSION_REFRESH_REQUIRED');
+                response = await send(next.access_token);
+            }
+            return response;
+        };
+        options.global = { ...(options.global || {}), fetch: authenticatedFetch };
+        client = window.supabase.createClient(url, anonKey, options);
+        return client;
     },
     status() {
         const jwt = this.getUserJwt();
@@ -6509,7 +6576,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.130', build: 561, app_js_v: 1428 };
+const M0_PWA_IDENTITY = { version: '2.6.131', build: 562, app_js_v: 1429 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
@@ -11813,7 +11880,7 @@ function bnfLogsDetailsHtml() {
     let cloud = {};
     try { cloud = b?.cloudStatus ? JSON.parse(b.cloudStatus()) : {}; } catch (_) {}
     const p = readNativeJson('getBnfProjectionStatus', null);
-    return `<details class="section"><summary>☁️ Data & recovery</summary><p>${e(bnfCloudStatusText(cloud))}</p><div class="brain-detail">Evidence recording: ${e(p?.evidence_status || 'Not recorded')} · snapshot ${bnfIst(p?.as_of_ms)}<br>Pending rows remain durable on this phone until confirmed.</div></details>
+    return `<details class="section"><summary>☁️ Data & recovery</summary>${legacyCloudSignInHtml()}<p>${e(bnfCloudStatusText(cloud))}</p><div class="brain-detail">Evidence recording: ${e(p?.evidence_status || 'Not recorded')} · snapshot ${bnfIst(p?.as_of_ms)}<br>Pending rows remain durable on this phone until confirmed.</div></details>
         <details class="section"><summary>Source & build details</summary><div class="brain-detail">PWA ${e(M0_PWA_IDENTITY.version)} · b${M0_PWA_IDENTITY.build} · app.js v${M0_PWA_IDENTITY.app_js_v}<br>Bundle ${(p?.artifacts?.bundles || []).map(x => e(x.session_date + ' · ' + x.payload_sha256)).join('<br>') || 'Not reported'}<br>Native identity is shown in the candidate app header and exported log diagnostics.</div></details>
         <details class="section"><summary>📁 Archived research exports</summary><div class="brain-detail">Historical research only. These records do not control the BNF projection.</div><button class="btn-paper" onclick="exportX1ResearchJournal()">Export X1 research journal</button><button class="btn-paper" onclick="exportDailyReview()">Export daily review</button><button class="btn-paper" onclick="m0ExportResearch()">Export captured research evidence</button></details>`;
 }
@@ -11856,4 +11923,23 @@ function bnfReasonText(code) {
     if (s.includes('POSITION_OPEN_STOP_TARGET_AND_THESIS_MONITORED')) return 'Position open; stop, target and thesis exits are monitored.';
     if (s.startsWith('DECISION_') || s.startsWith('EXPIRED')) return 'This recommendation expired or changed before entry checks completed.';
     return s.replace(/_/g, ' ');
+}
+
+
+function legacyCloudSignInHtml() {
+    if (nativeBridge()?.legacyCloudWriteAsync) return '<p>Cloud uploads use your signed-in app account.</p>';
+    return `<form onsubmit="signInLegacyCloudFromUI(event)"><p>Sign in with your existing app account to sync cloud records. Local Paper data stays on this device while sync is pending.</p>
+        <label for="legacy-cloud-email">App account email</label><input id="legacy-cloud-email" type="email" autocomplete="username" required>
+        <label for="legacy-cloud-password">Password</label><input id="legacy-cloud-password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in for cloud sync</button><p id="legacy-cloud-auth-status" role="status"></p></form>`;
+}
+async function signInLegacyCloudFromUI(event) {
+    event.preventDefault();
+    const password = document.getElementById('legacy-cloud-password');
+    const status = document.getElementById('legacy-cloud-auth-status');
+    try {
+        const result = await DB.supabase.auth.signInWithPassword({ email: document.getElementById('legacy-cloud-email').value.trim(), password: password.value });
+        status.textContent = result.error ? 'Sign-in failed. Check your account details or connection.' : 'Signed in. Pending cloud sync can resume.';
+    } catch (_) { status.textContent = 'Sign-in unavailable. Local data is retained.'; }
+    finally { password.value = ''; }
 }
