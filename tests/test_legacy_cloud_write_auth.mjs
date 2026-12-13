@@ -7,7 +7,7 @@ const block=source.slice(source.indexOf('const AUTH_ACCESS ='),source.indexOf('/
 function setup({native=null,session={access_token:'old',user:{id:'owner'}},next={access_token:'new',user:{id:'owner'}},codes=[201]}={}) {
  const sent=[],nativeSent=[];let options,refreshes=0;
  const client={auth:{getSession:async()=>({data:{session}}),refreshSession:async()=>{refreshes++;return {data:{session:next}};}}};
- const context={URL,Request,Response,Headers,localStorage:{getItem:()=>null},nativeBridge:()=>native?{legacyCloudWrite:raw=>{nativeSent.push(JSON.parse(raw));return JSON.stringify({status:201,body:'{"id":7}'});}}:null,
+ const context={URL,Request,Response,Headers,setTimeout,clearTimeout,localStorage:{getItem:()=>null},nativeBridge:()=>native?{legacyCloudWriteAsync:(id,raw)=>{nativeSent.push(JSON.parse(raw));Promise.resolve().then(()=>context.window.onLegacyCloudWriteResult(id,JSON.stringify({status:201,body:'{"id":7}'})));return true;}}:null,
   window:{supabase:{createClient:(_url,_key,o)=>{options=o;return client;}}},fetch:async request=>{sent.push(request);return new Response('{}',{status:codes[Math.min(sent.length-1,codes.length-1)]});}};
  vm.runInNewContext(block+'\nglobalThis.auth=AUTH_ACCESS;',context);
  context.auth.createClient('https://project.supabase.co','public-key');
