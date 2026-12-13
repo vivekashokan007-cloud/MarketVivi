@@ -1469,6 +1469,22 @@ const AUTH_ACCESS = {
         const options = this.clientOptions();
         const transport = (...args) => globalThis.fetch(...args);
         let client;
+        const pending = new Map();
+        window.onLegacyCloudWriteResult = (id, raw) => {
+            const waiter = pending.get(id); if (!waiter) return;
+            pending.delete(id); clearTimeout(waiter.timer);
+            try { waiter.resolve(JSON.parse(raw)); } catch (_) { waiter.reject(new Error('CLOUD_WRITE_RESULT_INVALID')); }
+        };
+        const nativeWrite = (bridge, body) => new Promise((resolve, reject) => {
+            const id = 'cloud_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+            const timer = setTimeout(() => { pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_TIMEOUT')); }, 60000);
+            pending.set(id, { resolve, reject, timer });
+            try {
+                if (!bridge.legacyCloudWriteAsync(id, JSON.stringify(body))) {
+                    clearTimeout(timer); pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_RETRY'));
+                }
+            } catch (_) { clearTimeout(timer); pending.delete(id); reject(new Error('CLOUD_WRITE_PENDING_RETRY')); }
+        });
         const authenticatedFetch = async (input, init) => {
             const request = new Request(input, init);
             const target = new URL(request.url);
@@ -1479,11 +1495,11 @@ const AUTH_ACCESS = {
                 return transport(request);
             }
             const bridge = typeof nativeBridge === 'function' ? nativeBridge() : null;
-            if (bridge?.legacyCloudWrite) {
-                const reply = JSON.parse(bridge.legacyCloudWrite(JSON.stringify({
+            if (bridge?.legacyCloudWriteAsync) {
+                const reply = await nativeWrite(bridge, {
                     path: table + target.search, method: request.method,
                     body: await request.clone().text(), prefer: request.headers.get('Prefer') || ''
-                })));
+                });
                 return new Response(reply.status === 204 ? null : reply.body, {
                     status: reply.status, headers: { 'Content-Type': 'application/json', 'Content-Range': reply.contentRange || '' }
                 });
@@ -11902,7 +11918,7 @@ function bnfReasonText(code) {
 
 
 function legacyCloudSignInHtml() {
-    if (nativeBridge()?.legacyCloudWrite) return '<p>Cloud uploads use your signed-in app account.</p>';
+    if (nativeBridge()?.legacyCloudWriteAsync) return '<p>Cloud uploads use your signed-in app account.</p>';
     return `<form onsubmit="signInLegacyCloudFromUI(event)"><p>Sign in with your existing app account to sync cloud records. Local Paper data stays on this device while sync is pending.</p>
         <label for="legacy-cloud-email">App account email</label><input id="legacy-cloud-email" type="email" autocomplete="username" required>
         <label for="legacy-cloud-password">Password</label><input id="legacy-cloud-password" type="password" autocomplete="current-password" required>
