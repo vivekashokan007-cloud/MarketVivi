@@ -6064,6 +6064,22 @@ function bnfPaperCapitalSync(c) {
     return out;
 }
 
+function bnfV10BenchmarkHtml(inputs) {
+    const p = (inputs?.forecast_artifacts?.bundles || []).map(b => b.research_forecast).find(v => v?.model === 'v10_five_minute_control');
+    if (!p || p.scope !== 'RESEARCH_PROJECTION' || !Number.isFinite(p.target_ms) || p.target_ms <= Date.now()
+        || !Array.isArray(p.pairs) || !Array.isArray(p.premium_quantiles) || p.pairs.length !== p.premium_quantiles.length) return '';
+    const rows = p.pairs.map((pair, i) => {
+        const b = p.premium_quantiles[i];
+        if (!Array.isArray(pair) || pair.length !== 3 || !Number.isFinite(pair[0]) || !Array.isArray(b) || b.length !== 6 || b.some(v => !Number.isFinite(v) || v < 0)) return '';
+        return `<tr><td>${escapeHtml(String(pair[0]))}</td><td>${bnfPaperPx(b[1])} (${bnfPaperPx(b[0])}–${bnfPaperPx(b[2])})</td><td>${bnfPaperPx(b[4])} (${bnfPaperPx(b[3])}–${bnfPaperPx(b[5])})</td></tr>`;
+    }).join('');
+    if (!rows) return '';
+    return `<details class="brain-detail" style="margin-top:8px"><summary>V10-based premium forecast · research comparison</summary>
+        <p>Previous-session forecast sealed ${bnfIst(p.sealed_ms)}. Target ${bnfIst(p.target_ms)} · expiry ${escapeHtml(String(p.expiry))}. Median (p10–p90), premium points.</p>
+        <table style="width:100%;font-size:11px"><tr><th>Strike</th><th>CALL</th><th>PUT</th></tr>${rows}</table>
+        <p>Pre-issued benchmark, not a rolling live forecast or a trade recommendation. The existing Paper decision and position protection are unchanged.</p></details>`;
+}
+
 function bnfPaperInputsTable(inputs) {
     if (!inputs) return '';
     const e = escapeHtml;
@@ -6158,7 +6174,7 @@ function renderBnfPaperCard() {
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
@@ -6576,7 +6592,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.132', build: 563, app_js_v: 1430 };
+const M0_PWA_IDENTITY = { version: '2.6.133', build: 564, app_js_v: 1431 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
