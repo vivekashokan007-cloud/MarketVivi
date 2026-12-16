@@ -3,7 +3,7 @@
 // controls, and the read-only export button/result path.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sandbox } from './ev12_harness.mjs';
@@ -101,7 +101,16 @@ test('S2d. export button forwards PWA identity through the real facade; result c
   const { ab, d } = androidBridge();
   const ctx = chain(ab);
   ctx.m0ExportResearch();
-  assert.deepEqual(JSON.parse(d.exportArgs[0]), { version: '2.6.132', build: 563, app_js_v: 1430 });
+  // Derive the expected exported identity from the independently served page,
+  // not app.js (the unit under test) or a duplicate release-version literal.
+  const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const versionLabel = index.match(/<span class="version">v(\d+\.\d+\.\d+) · b(\d+)<\/span>/);
+  const scriptVersion = index.match(/<script src="app\.js\?v=(\d+)"><\/script>/);
+  assert.ok(versionLabel, 'index.html must declare the version and build');
+  assert.ok(scriptVersion, 'index.html must declare the app.js cache version');
+  assert.deepEqual(JSON.parse(d.exportArgs[0]), {
+    version: versionLabel[1], build: Number(versionLabel[2]), app_js_v: Number(scriptVersion[1])
+  });
   assert.match(card(ctx), /Export: PICKER_OPENING/);
   assert.equal(d.calls.filter((c) => c[0] === 'set' || c[0] === 'MARKET').length, 0, 'export never toggles or touches market');
   ctx.m0OnResearchExportResult(JSON.stringify({ status: 'COMPLETE_VERIFIED', zip_sha256: 'ab'.repeat(32), zip_bytes: 95525,
