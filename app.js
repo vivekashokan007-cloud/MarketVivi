@@ -6152,6 +6152,9 @@ function bnfPaperEnterBody(c) {
 
 function bnfPaperPx(v) { const n = v === null || v === undefined || v === '' ? NaN : Number(v); return Number.isFinite(n) ? n.toFixed(2) : '—'; }
 
+// Evidence categories are identifiers from the native journal, not recommendations.
+const BNF_PAPER_DIAGNOSTIC_CATEGORIES = ['LONG_CE', 'LONG_PE', 'VERTICAL'];
+
 function renderBnfPaperCard() {
     const el = document.getElementById('bnf-paper-card');
     if (!el) return;
@@ -6194,7 +6197,7 @@ function renderBnfPaperCard() {
         const br = c.binding_reason;
         const why = (c.why || []).map(w => `<li>${e(bnfReasonText(w))}</li>`).join('');
         const alts = c.diagnostic_alternatives || {};
-        const diagRows = ['LONG_CE', 'LONG_PE', 'VERTICAL'].map(k => {
+        const diagRows = BNF_PAPER_DIAGNOSTIC_CATEGORIES.map(k => {
             const r = alts[k];
             if (!r || typeof r.candidate_id !== 'string') return '';
             const deduction = Number.isFinite(r.policy_session_mean_rupees) && Number.isFinite(r.lcb_rupees)

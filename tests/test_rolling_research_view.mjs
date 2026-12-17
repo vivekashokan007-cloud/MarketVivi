@@ -15,6 +15,7 @@ const context = {Date: SimulatedDate,
     bnfIst: n => new Date(n).toISOString()};
 vm.createContext(context);
 vm.runInContext(fn('bnfRollingResearchHtml'), context);
+vm.runInContext(source.match(/const BNF_PAPER_DIAGNOSTIC_CATEGORIES = \[[^\]]+\];/)[0], context);
 
 test('native readback renders the conditioned forecast as read-only research', () => {
     const result = context.bnfRollingResearchHtml({forecast_artifacts: {research_projection: fixture.view}});
