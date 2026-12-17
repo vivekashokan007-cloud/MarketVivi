@@ -6080,6 +6080,30 @@ function bnfV10BenchmarkHtml(inputs) {
         <p>Pre-issued benchmark, not a rolling live forecast or a trade recommendation. The existing Paper decision and position protection are unchanged.</p></details>`;
 }
 
+function bnfRollingResearchHtml(inputs) {
+    const p = inputs?.forecast_artifacts?.research_projection;
+    if (!p || p.scope !== 'RESEARCH_ONLY' || !['AVAILABLE', 'REFRESH_DUE'].includes(p.status)
+        || !Number.isFinite(p.target_ms) || p.target_ms <= Date.now()
+        || typeof p.expiry !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.expiry)
+        || !Array.isArray(p.pairs) || !Array.isArray(p.premium_quantiles)
+        || p.pairs.length !== p.premium_quantiles.length) return '';
+    const rows = p.pairs.map((pair, i) => {
+        const band = p.premium_quantiles[i];
+        if (!Array.isArray(pair) || pair.length !== 3 || !Number.isFinite(pair[0])
+            || !Array.isArray(band) || band.length !== 6
+            || band.some(v => !Number.isFinite(v) || v < 0)
+            || band[0] > band[1] || band[1] > band[2]
+            || band[3] > band[4] || band[4] > band[5]) return '';
+        return `<tr><td>${escapeHtml(String(pair[0]))}</td><td>${bnfPaperPx(band[1])} (${bnfPaperPx(band[0])}–${bnfPaperPx(band[2])})</td><td>${bnfPaperPx(band[4])} (${bnfPaperPx(band[3])}–${bnfPaperPx(band[5])})</td></tr>`;
+    }).join('');
+    if (!rows) return '';
+    const freshness = p.status === 'REFRESH_DUE' ? ' · refresh due' : '';
+    return `<details class="brain-detail" style="margin-top:8px"><summary>Research premium ranges${freshness}</summary>
+        <p>Expiry ${escapeHtml(String(p.expiry))} · Target ${escapeHtml(bnfIst(p.target_ms))}</p>
+        <table><thead><tr><th>Strike</th><th>CALL median (range)</th><th>PUT median (range)</th></tr></thead><tbody>${rows}</tbody></table>
+        <p>Research forecast only. Paper decisions use their existing checks.</p></details>`;
+}
+
 function bnfPaperInputsTable(inputs) {
     if (!inputs) return '';
     const e = escapeHtml;
@@ -6174,7 +6198,7 @@ function renderBnfPaperCard() {
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
