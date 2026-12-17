@@ -6193,10 +6193,20 @@ function renderBnfPaperCard() {
     } else {
         const br = c.binding_reason;
         const why = (c.why || []).map(w => `<li>${e(bnfReasonText(w))}</li>`).join('');
+        const alts = c.diagnostic_alternatives || {};
+        const diagRows = ['LONG_CE', 'LONG_PE', 'VERTICAL'].map(k => {
+            const r = alts[k];
+            if (!r || typeof r.candidate_id !== 'string') return '';
+            const deduction = Number.isFinite(r.policy_session_mean_rupees) && Number.isFinite(r.lcb_rupees)
+                ? r.policy_session_mean_rupees - r.lcb_rupees : null;
+            const refusals = Array.isArray(r.refusals) ? r.refusals.map(x => e(bnfReasonText(String(x)))).join(', ') : 'unavailable';
+            return `<tr><td>${e(r.candidate_id)} · ${e(String(r.horizon || '—'))}</td><td>${bnfPaperRupees(r.policy_session_mean_rupees)}</td><td>${bnfPaperRupees(deduction)}</td><td>${bnfPaperRupees(r.lcb_rupees)}</td><td>${refusals || 'none'}</td></tr>`;
+        }).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
-            <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>`;
+            <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>
+            ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><table><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></details>` : ''}`;
     }
     el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
 }

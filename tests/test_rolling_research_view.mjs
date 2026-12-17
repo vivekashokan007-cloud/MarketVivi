@@ -58,3 +58,23 @@ test('the Paper card renders the range without changing WAIT', () => {
     assert.match(element.innerHTML, /Research premium ranges/);
     assert.doesNotMatch(element.innerHTML, /<button/);
 });
+
+test('WAIT explains the exact retained candidate without making it actionable', () => {
+    const element = {innerHTML: '', dataset: {}};
+    const card = {state: 'WAIT', action: 'WAIT', decision_id: 'test', why: [], inputs: {},
+        diagnostic_alternatives: {LONG_CE: {candidate_id:'LONG_CE_2026-12-29_63000', horizon:'60m',
+            policy_session_mean_rupees:-174.12, lcb_rupees:-428.21, refusals:['LCB_NOT_POSITIVE']}}};
+    Object.assign(context, {document: {getElementById: () => element}, bnfPaperCardView: () => card,
+        STATE: {}, bnfPaperDisplayState: () => 'WAIT', bnfPaperSettingsForm: () => '',
+        bnfPaperCapitalSync: () => '', bnfPaperInputsTable: () => '', bnfV10BenchmarkHtml: () => '',
+        bnfEvaluationHtml: () => '', bnfPositionActive: () => false, bnfReasonText: value => value,
+        bnfPaperRupees: value => value == null ? '—' : `₹${Math.round(value)}`, readNativeJson: () => null});
+    vm.runInContext(fn('renderBnfPaperCard'), context);
+    context.renderBnfPaperCard();
+    assert.match(element.innerHTML, /63000 · 60m/);
+    assert.match(element.innerHTML, /₹-174/);
+    assert.match(element.innerHTML, /₹254/);
+    assert.match(element.innerHTML, /₹-428/);
+    assert.match(element.innerHTML, /not the complete menu/);
+    assert.doesNotMatch(element.innerHTML, /<button/);
+});
