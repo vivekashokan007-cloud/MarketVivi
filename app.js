@@ -2046,14 +2046,13 @@ async function reviewBranchProposal(rowId, nextStatus) {
 
 function syncUpstoxTokenToNative({ promptIfMissing = false } = {}) {
     if (typeof NativeBridge === 'undefined' || typeof NativeBridge.setApiToken !== 'function') return false;
-    let token = localStorage.getItem('mr2_upstox_token') || '';
-    token = token.trim();
-    if (!token && promptIfMissing) {
-        token = (window.prompt('Paste Upstox access token for live market data') || '').trim();
-        if (token) localStorage.setItem('mr2_upstox_token', token);
-    }
-    if (!token) return false;
-    NativeBridge.setApiToken(token);
+    let token = (localStorage.getItem('mr2_upstox_token') || '').trim();
+    if (token && NativeBridge.setApiToken(token) !== false) return true; // older native builds returned undefined
+    localStorage.removeItem('mr2_upstox_token');
+    if (!promptIfMissing) return false;
+    token = (window.prompt('Paste a fresh Upstox access token for live market data') || '').trim();
+    if (!token || NativeBridge.setApiToken(token) === false) return false;
+    localStorage.setItem('mr2_upstox_token', token);
     return true;
 }
 
