@@ -1016,7 +1016,7 @@ function reconcileNativeSessionUi(snapshot = null) {
     // Android is restarting the polling service. A fresh service state is not
     // required to restore the form; only the current-session input authority is.
     if (!hasLockedMorningForToday(snap)) return false;
-    const watching = serviceStatus?.running === true
+    const watching = serviceStatus?.running === true && serviceStatus?.monitorHealthy === true
         && todayNativeSessionActive(serviceStatus, latestPoll, pollHistory, baseline);
 
     STATE.morningExpandedAfterLock = false;
@@ -1072,9 +1072,9 @@ function updateWatchStatusHint(serviceStatus = null) {
             return;
         }
         if (serviceStatus?.marketReason === 'OPEN') {
-            watchEl.textContent = serviceStatus?.running
+            watchEl.textContent = serviceStatus?.running && serviceStatus?.monitorHealthy === true
                 ? '🟢 Passive capture running · Lock & Scan to arm brain'
-                : '🟢 Auto capture starting · Lock & Scan to arm brain';
+                : '🟠 Passive capture starting or unverified · Lock & Scan to arm brain';
             return;
         }
         const nextText = nextAutoStartText(serviceStatus);
@@ -1084,7 +1084,9 @@ function updateWatchStatusHint(serviceStatus = null) {
     }
     if (serviceStatus?.running) {
         const missLabel = missed > 0 ? ` · missed ${missed}` : '';
-        watchEl.textContent = `🟢 Auto polling${coverageLabel}${missLabel}`;
+        watchEl.textContent = serviceStatus.monitorHealthy === true
+            ? `🟢 Auto polling${coverageLabel}${missLabel}`
+            : `🟠 Monitoring unverified${coverageLabel}${missLabel}`;
         return;
     }
     if (!serviceStatus?.tokenReady) {
@@ -6054,7 +6056,9 @@ function bnfPaperCapitalSync(c) {
     const e = escapeHtml, k = c.capital, sy = c.sync;
     let out = '';
     if (k) {
-        out += k.status === 'OK'
+        out += k.status === 'SETTLEMENT_COSTS_UNRESOLVED'
+            ? '<div style="font-size:11px;margin-top:6px;color:#b45309">Managed Paper capital pending verified settlement charges. Existing positions and manual Paper access are unaffected.</div>'
+            : k.status === 'OK'
             ? `<div style="font-size:11px;margin-top:6px">Paper capital: available ${bnfPaperRupees(k.available_rupees)} · reserved ${bnfPaperRupees(k.reserved_rupees)} · <b>free ${bnfPaperRupees(k.free_rupees)}</b></div>`
             : `<div style="font-size:11px;margin-top:6px;color:#f59e0b">Paper capital: ${e(k.status)} — admission is refused until a Paper account balance is entered or fresh broker funds are read.</div>`;
     }
@@ -6167,10 +6171,11 @@ function renderBnfPaperCard() {
     const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}${p.state_note ? `<div style="font-size:11px;color:#b45309">${e(p.state_note)}</div>` : ''}
         ${/^(OPEN|EXIT_PENDING)$/.test(String(p.status)) ?
             `<button onclick="bnfPaperConfirmClose(${JSON.stringify(String(p.plan_id)).replace(/"/g, '&quot;')})" style="margin-left:8px;padding:2px 8px;font-size:11px;border:1px solid var(--border);background:transparent;border-radius:6px">Close now</button>` : ''}</div>`).join('');
-    const actions = (c.position_actions || []).map(a => {
+    const actions = (c.position_monitor?.status === 'MONITOR_FAILED_RETRY'
+        ? '<div style="color:#b45309;font-size:12px">Position check incomplete · retrying fresh quotes. Protection status unverified.</div>' : '') + (c.position_actions || []).map(a => {
         const ev = a.expiry_evaluation, me = ev && ev.market_exit, st = ev && ev.settlement;
         const exp = me && st ? `<div style="font-size:11px;color:var(--text-muted)">Expiry hour · close now: ${me.available ? bnfPaperRupees(me.net_rupees) + ' after costs' : e(String(me.reason || 'unavailable'))} · hold to settlement: ${st.available ? bnfPaperRupees(st.hold_net_rupees) + ' (LCB of advantage ' + bnfPaperRupees(st.hold_advantage_lcb_rupees) + ')' : 'not available — ' + e((st.unsupported_reasons || []).join('; '))}</div>` : '';
-        return `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.reason || '')}</div>${exp}`;
+        return `<div style="font-size:12px;color:#f59e0b">${e(a.action || '')} · ${e(a.trigger || a.quote_issue || a.reason || '')}</div>${exp}`;
     }).join('');
     const waitingServer = c.last_request?.decision_id === c.decision_id && c.last_request.status === 'PENDING' && c.last_request.reason === 'AWAITING_SERVER_ADMISSION' ?
         `<div style="font-size:12px;margin-top:4px;color:#b45309">Entry requested - waiting for the server to accept it. It is not a position yet; nothing is monitored or exited until it is accepted, and it expires if the server does not accept it in time.</div>` : '';
@@ -6211,7 +6216,7 @@ function renderBnfPaperCard() {
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>
             ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><table><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></details>` : ''}`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, readNativeJson('getBnfProjectionStatus', null)?.latest_counts)}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null)))}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
@@ -8153,7 +8158,7 @@ function updateLockScanUi(snapshot = null) {
     const pollCount = Number.isFinite(serviceStatus.polls)
         ? serviceStatus.polls
         : (STATE.pollCount || (Array.isArray(snap?.pollHistory) ? snap.pollHistory.length : 0) || 0);
-    const isRunning = !!serviceStatus.running || !!STATE.isWatching;
+    const isRunning = serviceStatus.running === true && serviceStatus.monitorHealthy === true;
 
     document.querySelectorAll('.morning-input').forEach(el => el.disabled = true);
     if (btnLock) {
@@ -10303,7 +10308,7 @@ function renderFooter(snapshot = null) {
     const time = API.istNow();
     const snap = renderSnapshot(snapshot);
     const serviceStatus = snap?.serviceStatus || readNativeJson('getServiceStatus', {});
-    const watching = serviceStatus.running ? '🟢' : '⏹';
+    const watching = serviceStatus.running ? (serviceStatus.monitorHealthy === true ? '🟢' : '🟠') : '⏹';
     const nativePolls = Number.isFinite(serviceStatus.polls) ? serviceStatus.polls : 0;
     const polls = Math.max(nativePolls, STATE.pollCount || 0);
     const c = bnfPaperCardView();
@@ -11851,6 +11856,11 @@ function bnfDecisionSummary(c) {
     if (st === 'ENTER') return c.thesis_text || 'A Paper opportunity passed the decision checks. Admission rechecks fresh prices.';
     return c.binding_reason?.meaning || c.binding_reason?.text || c.binding_reason?.message || (c.why || []).join(' · ') || 'No suitable trade in the latest evaluation.';
 }
+function bnfMatchingEvaluationCounts(card, status) {
+    return card && status && card.decision_id && card.decision_hash &&
+        status.decision_id === card.decision_id && status.decision_hash === card.decision_hash &&
+        status.as_of_ms === card.as_of_ms ? status.latest_counts || null : null;
+}
 function bnfEvaluationHtml(c, counts = null) {
     const e = escapeHtml;
     const ev = c?.evaluation || {};
@@ -11875,7 +11885,7 @@ function bnfPositionCards(c) {
         <div class="brain-detail">${e(p.plan_id)} · expiry ${e(p.expiry)} · ${e(String(p.units ?? '—'))} units</div>
         ${(p.legs || []).map(l => `<div>${e(l.side)} ${e(String(l.strike ?? ''))} ${e(l.option_type || '')} · entry ${bnfPaperPx(l.entry_px)} · <small>${e(l.instrument_key)}</small></div>`).join('')}
         <p>Stop ${bnfPaperRupees(p.stop_rupees)} · Target ${bnfPaperRupees(p.target_rupees)}<br>Entry fee ${bnfPaperRupees(p.entry_fee_rupees)} · Reserved ${bnfPaperRupees(p.reserved_capital_rupees)}</p>
-        <div class="brain-detail">${p.close ? `Recorded close net ${bnfPaperRupees(p.close.net_rupees)}` : `Last monitored net ${bnfPaperRupees(p.latest_monitor?.close_now_net_rupees)} · ${bnfIst(p.latest_monitor?.eval_ts_ms)}`}<br>
+        <div class="brain-detail">${p.close ? `${p.close.mode === "OFFICIAL_SETTLEMENT" && p.close.costs_basis !== "COMPLETE" ? "Provisional settlement net · charges unverified" : "Recorded close net"} ${bnfPaperRupees(p.close.net_rupees)}` : `Last monitored net ${bnfPaperRupees(p.latest_monitor?.close_now_net_rupees)} · ${bnfIst(p.latest_monitor?.eval_ts_ms)}`}<br>
         Last monitor action: ${e(p.latest_monitor?.result || 'Not available')}<br>Quote check: ${e(p.latest_monitor?.quote_issue || (p.latest_monitor ? 'Executable side checked at the time above' : 'Not available'))}<br>
         ${e(p.state_note || '')}<br>Server admission: ${e(p.server_admission || 'Not confirmed')} · Close: ${e(p.close_confirmation || 'Not requested')}${p.server_conflict ? ' · CONFLICT' : ''}<br>
         Hard exit: ${bnfIst(p.deadline_ms)}<br>Close now rechecks fresh executable quotes and fees.</div>
