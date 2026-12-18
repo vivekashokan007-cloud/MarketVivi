@@ -15,6 +15,8 @@ test('evaluation coverage belongs to exact card identity and cutoff',()=>{
     assert.equal(matching(card,{...same,decision_hash:'different'}),null);
     assert.equal(matching(card,{...same,as_of_ms:124}),null);
     assert.equal(matching(card,{latest_counts:counts}),null);
+    assert.equal(matching({...card,as_of_ms:undefined},{...same,as_of_ms:undefined}),null);
+    assert.equal(matching({...card,as_of_ms:0},{...same,as_of_ms:0}),null);
 });
 test('green monitoring indicator requires native confirmed health',()=>{
     assert.match(js,/serviceStatus\.running === true && serviceStatus\.monitorHealthy === true/);

@@ -15,6 +15,7 @@ const context = {Date: SimulatedDate,
     bnfIst: n => new Date(n).toISOString()};
 vm.createContext(context);
 vm.runInContext(fn('bnfRollingResearchHtml'), context);
+vm.runInContext(fn('bnfMatchingEvaluationCounts'), context);
 vm.runInContext(source.match(/const BNF_PAPER_DIAGNOSTIC_CATEGORIES = \[[^\]]+\];/)[0], context);
 
 test('native readback renders the conditioned forecast as read-only research', () => {
@@ -78,4 +79,27 @@ test('WAIT explains the exact retained candidate without making it actionable', 
     assert.match(element.innerHTML, /₹-428/);
     assert.match(element.innerHTML, /not the complete menu/);
     assert.doesNotMatch(element.innerHTML, /<button/);
+});
+
+test('the rendered Trade card passes only its own sealed evaluation counts', () => {
+    const element = {innerHTML: '', dataset: {}};
+    const card = {state: 'WAIT', action: 'WAIT', decision_id: 'decision-test', decision_hash: 'sealed-hash',
+        as_of_ms: fixture.simulated_clock_ms, why: [], inputs: {}};
+    let projection = {...card, latest_counts: {candidates: 17}}, seen;
+    Object.assign(context, {document: {getElementById: () => element},
+        bnfPaperCardView: () => card, STATE: {}, bnfPaperDisplayState: () => 'WAIT',
+        bnfPaperSettingsForm: () => '', bnfPaperCapitalSync: () => '', bnfPaperInputsTable: () => '',
+        bnfV10BenchmarkHtml: () => '', bnfEvaluationHtml: (c, counts) => { seen = counts; return ''; },
+        bnfPositionActive: () => false, bnfReasonText: value => value, readNativeJson: () => projection});
+    vm.runInContext(fn('renderBnfPaperCard'), context);
+    context.renderBnfPaperCard();
+    assert.equal(seen, projection.latest_counts);
+    for (const changes of [{decision_id: 'other'}, {decision_hash: 'other'},
+                           {as_of_ms: card.as_of_ms+1}, {as_of_ms: undefined}]) {
+        projection = {...card, ...changes, latest_counts: {candidates: 99}};
+        context.renderBnfPaperCard();
+        assert.equal(seen, null);
+        assert.match(element.innerHTML, /WAIT — no recommendation/);
+        assert.doesNotMatch(element.innerHTML, /<button/);
+    }
 });

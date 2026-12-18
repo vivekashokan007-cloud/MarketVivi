@@ -1016,7 +1016,8 @@ function reconcileNativeSessionUi(snapshot = null) {
     // Android is restarting the polling service. A fresh service state is not
     // required to restore the form; only the current-session input authority is.
     if (!hasLockedMorningForToday(snap)) return false;
-    const watching = serviceStatus?.running === true && serviceStatus?.monitorHealthy === true
+    const running = serviceStatus?.running === true;
+    const watching = running && serviceStatus?.monitorHealthy === true
         && todayNativeSessionActive(serviceStatus, latestPoll, pollHistory, baseline);
 
     STATE.morningExpandedAfterLock = false;
@@ -1027,15 +1028,16 @@ function reconcileNativeSessionUi(snapshot = null) {
     collapseMorning({ force: true });
     const lockBtn = document.getElementById('btn-lock');
     if (lockBtn) {
-        lockBtn.textContent = watching ? 'Watching...' : 'Locked';
+        lockBtn.textContent = watching ? 'Watching...' : running ? 'Monitoring unverified' : 'Locked';
         lockBtn.disabled = true;
     }
     document.querySelectorAll('.morning-input').forEach(el => { el.disabled = true; });
     const watchEl = document.getElementById('watch-status');
     if (watchEl) watchEl.textContent = watching
         ? `🟢 Watching · Poll #${STATE.pollCount}`
-        : '🔒 Morning data locked · waiting for polling';
-    updateLockScanUi();
+        : running ? `🟠 Monitoring unverified · Poll #${STATE.pollCount}`
+            : '🔒 Morning data locked · waiting for polling';
+    updateLockScanUi(snap);
     return true;
 }
 
@@ -8158,17 +8160,19 @@ function updateLockScanUi(snapshot = null) {
     const pollCount = Number.isFinite(serviceStatus.polls)
         ? serviceStatus.polls
         : (STATE.pollCount || (Array.isArray(snap?.pollHistory) ? snap.pollHistory.length : 0) || 0);
-    const isRunning = serviceStatus.running === true && serviceStatus.monitorHealthy === true;
+    const isRunning = serviceStatus.running === true;
+    const isHealthy = serviceStatus.running === true && serviceStatus.monitorHealthy === true;
 
     document.querySelectorAll('.morning-input').forEach(el => el.disabled = true);
     if (btnLock) {
         btnLock.disabled = true;
-        btnLock.textContent = isRunning ? 'Watching...' : 'Locked';
+        btnLock.textContent = isHealthy ? 'Watching...' : isRunning ? 'Monitoring unverified' : 'Locked';
     }
     if (statusEl && !statusEl.textContent.startsWith('Lock failed')) {
-        statusEl.textContent = isRunning
+        statusEl.textContent = isHealthy
             ? `✅ Watching market${pollCount ? ` · Poll #${pollCount}` : ''}`
-            : '✅ Morning data locked. Use Trade → Rescan to refresh analysis.';
+            : isRunning ? `🟠 Monitoring unverified${pollCount ? ` · Poll #${pollCount}` : ''}. Morning data remains locked.`
+                : '✅ Morning data locked. Use Trade → Rescan to refresh analysis.';
     }
     collapseMorning();
 }
@@ -11858,6 +11862,7 @@ function bnfDecisionSummary(c) {
 }
 function bnfMatchingEvaluationCounts(card, status) {
     return card && status && card.decision_id && card.decision_hash &&
+        Number.isFinite(card.as_of_ms) && card.as_of_ms > 0 &&
         status.decision_id === card.decision_id && status.decision_hash === card.decision_hash &&
         status.as_of_ms === card.as_of_ms ? status.latest_counts || null : null;
 }

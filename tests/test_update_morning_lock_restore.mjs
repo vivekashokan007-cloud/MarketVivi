@@ -15,12 +15,12 @@ function block(start, end) {
 const src = block('function reconcileNativeSessionUi(', 'function nextAutoStartText(')
   + block('function updateLockScanUi(', 'function renderAll(');
 
-function page({ acknowledged, running, baseline = { date: '2026-11-02' } }) {
+function page({ acknowledged, running, monitorHealthy, baseline = { date: '2026-11-02' } }) {
   const writes = [];
   const lock = { disabled: false, textContent: '🔒 Lock & Scan' };
   const status = { textContent: '' }, watch = { textContent: '' };
   const fields = [{ disabled: false }, { disabled: false }];
-  const snap = { baseline, pollHistory: [{ t: '13:40' }], latestPoll: { date: '2026-11-02' }, serviceStatus: { running, polls: 54 } };
+  const snap = { baseline, pollHistory: [{ t: '13:40' }], latestPoll: { date: '2026-11-02' }, serviceStatus: { running, monitorHealthy, polls: 54 } };
   const ctx = {
     STATE: { pollCount: 0, isWatching: false, morningExpandedAfterLock: false },
     document: { getElementById: id => ({ 'btn-lock': lock, status, 'watch-status': watch })[id],
@@ -48,17 +48,42 @@ test('update with saved morning record and stopped service restores lock immedia
   assert.deepEqual(p.writes, ['collapse', 'collapse']);
 });
 
-test('running service restores watching; a dated baseline alone cannot invent a morning lock', () => {
-  const active = page({ acknowledged: true, running: true });
+test('healthy running service restores watching; a dated baseline alone cannot invent a morning lock', () => {
+  const active = page({ acknowledged: true, running: true, monitorHealthy: true });
   assert.equal(active.ctx.reconcileNativeSessionUi(active.snap), true);
   assert.equal(active.lock.textContent, 'Watching...');
   assert.match(active.watch.textContent, /Poll #54/);
 
-  const stale = page({ acknowledged: false, running: true });
+  assert.match(active.watch.textContent, /🟢/);
+  const stale = page({ acknowledged: false, running: true, monitorHealthy: true });
   assert.equal(stale.ctx.reconcileNativeSessionUi(stale.snap), false);
   stale.ctx.updateLockScanUi(stale.snap);
   assert.equal(stale.lock.disabled, false);
   assert.deepEqual(stale.fields.map(f => f.disabled), [false, false]);
+});
+
+test('a running service with failed or missing health preserves the lock but is visibly unverified', () => {
+  for (const monitorHealthy of [false, undefined]) {
+    const p = page({ acknowledged: true, running: true, monitorHealthy });
+    assert.equal(p.ctx.reconcileNativeSessionUi(p.snap), true);
+    assert.equal(p.lock.textContent, 'Monitoring unverified');
+    assert.equal(p.lock.disabled, true);
+    assert.deepEqual(p.fields.map(f => f.disabled), [true, true]);
+    assert.match(p.status.textContent, /🟠 Monitoring unverified/);
+    assert.match(p.watch.textContent, /🟠 Monitoring unverified · Poll #54/);
+    assert.doesNotMatch(p.watch.textContent, /🟢/);
+    assert.doesNotMatch(p.status.textContent, /Watching market/);
+  }
+});
+
+test('stale web watching state and prior health cannot make a stopped service look active', () => {
+  const p = page({ acknowledged: true, running: false, monitorHealthy: true });
+  p.ctx.STATE.isWatching = true;
+  assert.equal(p.ctx.reconcileNativeSessionUi(p.snap), true);
+  assert.equal(p.lock.textContent, 'Locked');
+  assert.match(p.watch.textContent, /waiting for polling/);
+  assert.doesNotMatch(p.watch.textContent, /🟢/);
+  assert.doesNotMatch(p.status.textContent, /Watching market/);
 });
 
 test('the form distinguishes editing from refreshing candidates', () => {
