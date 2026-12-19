@@ -1068,6 +1068,10 @@ function updateWatchStatusHint(serviceStatus = null) {
     const missed = Number.isFinite(serviceStatus?.missedPollsToday) ? serviceStatus.missedPollsToday : Math.max(expectedByNow - polls, 0);
     const coverage = serviceStatus?.pollCoverageState || '';
     const coverageLabel = expectedByNow > 0 ? ` · polls ${polls}/${expectedByNow} slots` : '';
+    if (String(serviceStatus?.marketReason || '').startsWith('CALENDAR_UNVERIFIED')) {
+        watchEl.textContent = '🟠 Exchange calendar unverified · capture only; no forecast eligibility';
+        return;
+    }
     if (!lockedToday) {
         if (!serviceStatus?.tokenReady) {
             watchEl.textContent = '🟠 Paste Upstox token to enable 9:15 auto polling';

@@ -22,3 +22,14 @@ test('green monitoring indicator requires native confirmed health',()=>{
     assert.match(js,/serviceStatus\.running === true && serviceStatus\.monitorHealthy === true/);
     assert.doesNotMatch(js,/!!serviceStatus\.running \|\| !!STATE\.isWatching/);
 });
+test('unknown calendar observations are never a green verified session',()=>{
+    const match=js.match(/function updateWatchStatusHint\(serviceStatus = null\) \{[\s\S]*?\n\}/);
+    assert.ok(match);
+    const watch={textContent:''};
+    const display=runInNewContext(match[0]+'\nupdateWatchStatusHint',{
+        document:{getElementById:()=>watch},renderSnapshot:()=>({}),hasLockedMorningForToday:()=>true,STATE:{pollCount:0}
+    });
+    display({marketReason:'CALENDAR_UNVERIFIED',running:true,monitorHealthy:true,tokenReady:true,polls:2});
+    assert.match(watch.textContent,/calendar unverified/i);
+    assert.doesNotMatch(watch.textContent,/🟢|Session complete/);
+});
