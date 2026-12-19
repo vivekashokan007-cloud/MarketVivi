@@ -11199,8 +11199,6 @@ const EXPORT_TABLES = Object.freeze([]);
 const EXCEL_MAX_CELL_CHARS = 32767;
 const EXPORT_TRUNCATION_STATS = { count: 0 };
 const EXPORT_STORAGE_BUCKET = 'EXPORTS';
-const EXPORT_RETENTION_DAYS = 14;
-const EXPORT_MAX_FILES_TO_KEEP = 30;
 
 function jsonCell(value) {
     if (value === null || value === undefined) return '';
@@ -11242,52 +11240,6 @@ async function fetchAllExportRows(sb, table) {
     return rows;
 }
 
-async function cleanupOldExportFiles(sb, opts = {}) {
-    const keepDays = Number.isFinite(opts.keepDays) ? opts.keepDays : EXPORT_RETENTION_DAYS;
-    const keepCount = Number.isFinite(opts.keepCount) ? opts.keepCount : EXPORT_MAX_FILES_TO_KEEP;
-    const cutoffMs = Date.now() - (keepDays * 24 * 60 * 60 * 1000);
-    const keepSet = new Set(opts.keepPaths || []);
-
-    const allFiles = [];
-    const pageSize = 100;
-    for (let offset = 0; ; offset += pageSize) {
-        const { data, error } = await sb.storage.from(EXPORT_STORAGE_BUCKET).list('', {
-            limit: pageSize,
-            offset,
-            sortBy: { column: 'created_at', order: 'desc' },
-        });
-        if (error) throw new Error(`EXPORTS list failed: ${error.message}`);
-        const page = Array.isArray(data) ? data.filter(f => f && f.name) : [];
-        allFiles.push(...page);
-        if (page.length < pageSize) break;
-    }
-
-    const sorted = allFiles.sort((a, b) => {
-        const at = Date.parse(a.created_at || '') || 0;
-        const bt = Date.parse(b.created_at || '') || 0;
-        return bt - at;
-    });
-
-    const toDelete = [];
-    sorted.forEach((file, idx) => {
-        const name = file.name;
-        if (!name || keepSet.has(name)) return;
-        const createdAtMs = Date.parse(file.created_at || '') || 0;
-        const tooOld = createdAtMs > 0 && createdAtMs < cutoffMs;
-        const overCount = idx >= keepCount;
-        if (tooOld || overCount) toDelete.push(name);
-    });
-
-    if (!toDelete.length) return { scanned: sorted.length, deleted: 0 };
-
-    let deleted = 0;
-    for (let i = 0; i < toDelete.length; i += 100) {
-        const chunk = toDelete.slice(i, i + 100);
-        const { error: rmErr } = await sb.storage.from(EXPORT_STORAGE_BUCKET).remove(chunk);
-        if (!rmErr) deleted += chunk.length;
-    }
-    return { scanned: sorted.length, deleted };
-}
 
 function buildPollAuditRows(appConfigRows) {
     const pollRows = [];
@@ -11431,10 +11383,74 @@ async function saveExportBlobNative(filename, blob) {
     return result;
 }
 
+// Existing legacy exports are not a general table export. The private server
+// index returns only manually owner-verified object versions with byte hashes.
+// Use the signed-in SDK session and authenticated download, never a public or
+// signed bearer URL, never a service credential, and never an unverified listing.
+async function verifiedLegacyExportOwner(client) {
+    if (!client?.auth?.getUser) throw new Error('LEGACY_EXPORT_SIGN_IN_REQUIRED');
+    const {data,error} = await client.auth.getUser();
+    const user = data?.user;
+    if (error || !user?.id || user.is_anonymous === true) throw new Error('LEGACY_EXPORT_SIGN_IN_REQUIRED');
+    return user.id;
+}
+function validLegacyExportRow(row, owner) {
+    return row && row.owner_id === owner && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.object_id)
+        && typeof row.name === 'string' && row.name.length > 0 && row.name.length <= 512
+        && !row.name.startsWith('/') && !/[\\\x00-\x1f\x7f]/.test(row.name)
+        && !row.name.split('/').some(part => !part || part === '.' || part === '..')
+        && typeof row.version === 'string' && row.version.length > 0
+        && Number.isSafeInteger(row.bytes) && row.bytes > 0 && row.bytes <= 134217728
+        && typeof row.sha256 === 'string' && /^[0-9a-f]{64}$/.test(row.sha256);
+}
+async function listVerifiedLegacyExports(client) {
+    const owner = await verifiedLegacyExportOwner(client);
+    const {data,error} = await client.rpc('mr_secure_export_index');
+    // No fallback to storage.list or to public URLs. A stale or absent cutover
+    // is visible as unavailable, not as an authoritative empty archive.
+    if (error || !Array.isArray(data) || data.length > 1000 || data.some(r => !validLegacyExportRow(r,owner))
+        || new Set(data.map(r=>r.object_id)).size !== data.length || new Set(data.map(r=>r.name)).size !== data.length
+        || await verifiedLegacyExportOwner(client) !== owner) throw new Error('LEGACY_EXPORT_INDEX_UNVERIFIED');
+    return data.map(row => Object.freeze({...row}));
+}
+async function downloadVerifiedLegacyExport(client, objectId) {
+    const rows = await listVerifiedLegacyExports(client);
+    const row = rows.find(r => r.object_id === objectId);
+    if (!row) throw new Error('LEGACY_EXPORT_NOT_VERIFIED');
+    const {data,error} = await client.storage.from(EXPORT_STORAGE_BUCKET).download(row.name);
+    if (error || !data || data.size !== row.bytes || !globalThis.crypto?.subtle) throw new Error('LEGACY_EXPORT_BYTES_UNVERIFIED');
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await data.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
+    if (digest !== row.sha256 || await verifiedLegacyExportOwner(client) !== row.owner_id) throw new Error('LEGACY_EXPORT_BYTES_UNVERIFIED');
+    // Recheck the mapping after download: version, hash and ownership could have
+    // been revoked while in flight. Only the verified blob can be delivered.
+    const confirmed=(await listVerifiedLegacyExports(client)).find(r=>r.object_id===row.object_id);
+    if (!confirmed || ['owner_id','name','version','bytes','sha256'].some(k=>confirmed[k]!==row[k])) throw new Error('LEGACY_EXPORT_MAPPING_CHANGED');
+    return {name:row.name.split('/').at(-1),blob:data};
+}
 async function exportAllData() {
     const statusEl = document.getElementById('export-status');
-    if (statusEl) {
-        statusEl.textContent = 'Cloud export is paused until authenticated row ownership is deployed.';
+    const client = DB._client;
+    try {
+        const rows=await listVerifiedLegacyExports(client);
+        if (statusEl) {
+            statusEl.textContent=rows.length ? 'Verified archived exports:' : 'No verified archived exports are available.';
+            for (const row of rows) {
+                const button=document.createElement('button'); button.type='button'; button.textContent=row.name;
+                button.addEventListener('click', async()=>{
+                    button.disabled=true;
+                    try {
+                        const verified=await downloadVerifiedLegacyExport(client,row.object_id);
+                        const link=document.createElement('a'); const url=URL.createObjectURL(verified.blob);
+                        try {link.href=url; link.download=verified.name; link.click();} finally {setTimeout(()=>URL.revokeObjectURL(url),1000);}
+                    } catch (_) {button.textContent='Download unavailable — retry';}
+                    finally {button.disabled=false;}
+                });statusEl.appendChild(button);
+            }
+        }
+        return rows;
+    } catch (_) {
+        if(statusEl) statusEl.textContent='Verified archive unavailable. Sign in to the authorized account; unverified historical exports remain private.';
+        return null;
     }
 }
 
