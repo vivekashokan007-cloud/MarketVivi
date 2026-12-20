@@ -103,3 +103,22 @@ test('the rendered Trade card passes only its own sealed evaluation counts', () 
         assert.doesNotMatch(element.innerHTML, /<button/);
     }
 });
+
+test('experimental Paper authority is labelled without exposing the incumbent or an extra admission', () => {
+    const element = {innerHTML: '', dataset: {}};
+    const card = {state: 'WAIT', action: 'WAIT', decision_id: 'test', why: [], inputs: {},
+        recommendation_policy: {authority: 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V1'},
+        experimental_paper_comparison: {incumbent: {candidate_id: 'SILENT_PRIVATE_COMPARATOR'}}};
+    Object.assign(context, {document: {getElementById: () => element}, bnfPaperCardView: () => card,
+        bnfPaperDisplayState: () => 'WAIT', bnfPaperSettingsForm: () => '', bnfPaperCapitalSync: () => '',
+        bnfPaperInputsTable: () => '', bnfV10BenchmarkHtml: () => '', bnfEvaluationHtml: () => '',
+        bnfPositionActive: () => false, bnfReasonText: value => value, readNativeJson: () => null});
+    vm.runInContext(fn('renderBnfPaperCard'), context);
+    context.renderBnfPaperCard();
+    assert.match(element.innerHTML, /Experimental Paper selection.*economic validation pending/);
+    assert.match(element.innerHTML, /WAIT — no recommendation/);
+    assert.doesNotMatch(element.innerHTML, /SILENT_PRIVATE_COMPARATOR|<button/);
+    delete card.recommendation_policy;
+    context.renderBnfPaperCard();
+    assert.doesNotMatch(element.innerHTML, /Experimental Paper selection/);
+});

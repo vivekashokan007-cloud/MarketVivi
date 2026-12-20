@@ -6172,6 +6172,8 @@ function renderBnfPaperCard() {
     const e = escapeHtml;
     const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
     const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
+    const experimentalPolicy = c.recommendation_policy?.authority === 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V1'
+        ? '<div class="brain-detail">Experimental Paper selection · long options first · economic validation pending</div>' : '';
     const disclosures = (c.disclosures || []).map(d => `<div style="font-size:11px;margin-top:4px;color:#b45309">${e(d.text)}</div>`).join('');
     const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}${p.state_note ? `<div style="font-size:11px;color:#b45309">${e(p.state_note)}</div>` : ''}
         ${/^(OPEN|EXIT_PENDING)$/.test(String(p.status)) ?
@@ -6221,7 +6223,7 @@ function renderBnfPaperCard() {
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>
             ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><table><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></details>` : ''}`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null)))}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${experimentalPolicy}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null)))}${bnfPaperSettingsForm()}</div>`;
 }
 
 function renderEvExperiment() {
