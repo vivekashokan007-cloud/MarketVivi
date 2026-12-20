@@ -118,6 +118,13 @@ test('experimental Paper authority is labelled without exposing the incumbent or
     assert.match(element.innerHTML, /Experimental Paper selection.*economic validation pending/);
     assert.match(element.innerHTML, /WAIT — no recommendation/);
     assert.doesNotMatch(element.innerHTML, /SILENT_PRIVATE_COMPARATOR|<button/);
+    card.recommendation_policy = {authority: 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V2'};
+    context.renderBnfPaperCard();
+    assert.match(element.innerHTML, /Experimental Paper selection · long options first, then protected spreads · economic validation pending/);
+    assert.doesNotMatch(element.innerHTML, /SILENT_PRIVATE_COMPARATOR|<button/);
+    card.recommendation_policy = {authority: 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V9'};
+    context.renderBnfPaperCard();
+    assert.doesNotMatch(element.innerHTML, /Experimental Paper selection/);
     delete card.recommendation_policy;
     context.renderBnfPaperCard();
     assert.doesNotMatch(element.innerHTML, /Experimental Paper selection/);

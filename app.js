@@ -6172,7 +6172,10 @@ function renderBnfPaperCard() {
     const e = escapeHtml;
     const head = `<div style="font-size:11px;font-weight:700;letter-spacing:.04em;color:#0ea5e9">BANK NIFTY · PAPER ONLY · Real disabled · not a broker order</div>`;
     const asOf = `<div style="font-size:11px;color:var(--text-muted)">As of ${e(c.as_of_ist || '')} · decision ${e(String(c.decision_id).slice(0, 14))}</div>`;
-    const experimentalPolicy = c.recommendation_policy?.authority === 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V1'
+    const experimentalAuthority = String(c.recommendation_policy?.authority || '');
+    const experimentalPolicy = experimentalAuthority === 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V2'
+        ? '<div class="brain-detail">Experimental Paper selection · long options first, then protected spreads · economic validation pending</div>'
+        : experimentalAuthority === 'BNF_EXPERIMENTAL_PAPER_LONG_FIRST_V1'
         ? '<div class="brain-detail">Experimental Paper selection · long options first · economic validation pending</div>' : '';
     const disclosures = (c.disclosures || []).map(d => `<div style="font-size:11px;margin-top:4px;color:#b45309">${e(d.text)}</div>`).join('');
     const positions = (c.positions || []).map(p => `<div style="font-size:12px;margin-top:4px">${e(p.status)} · ${e(p.structure || '')} · exp ${e(p.expiry || '')} · id ${e(String(p.plan_id).slice(0, 14))}${p.state_note ? `<div style="font-size:11px;color:#b45309">${e(p.state_note)}</div>` : ''}
@@ -6641,7 +6644,7 @@ function m0ToggleReadbackView(e) {
 
 // ── M0 Stage 2 CI-2: read-only research export via the Android Storage Access Framework ──────────────────────
 let m0ExportState = null;
-const M0_PWA_IDENTITY = { version: '2.6.135', build: 566, app_js_v: 1433 };
+const M0_PWA_IDENTITY = { version: '2.6.136', build: 567, app_js_v: 1434 };
 function m0ExportResultView(e) {
     const r = m0ExportState;
     if (!r) return '';
