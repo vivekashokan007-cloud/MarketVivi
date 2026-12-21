@@ -19,7 +19,7 @@ export function projection({status=null,card=null,legacy={},proxy='https://relay
   bnfPaperCardView:()=>card,
   renderSnapshot:()=>({serviceStatus:{running:true,polls:37}})};
  vm.createContext(context);
- vm.runInContext(['bnfReasonText','bnfNumber','bnfIst','bnfPaperPx','bnfPaperRupees','bnfPaperDisplayState','bnfDecisionSummary','bnfConnectionsHtml','bnfEvaluationHtml','bnfPositionActive','bnfPositionCards','bnfSettlementForm','bnfRefusalHtml','bnfBreadthLabel','bnfCloudStatusText','bnfCountSummary','renderML','renderFooter'].map(fn).join('\n'),context);
+ vm.runInContext(['bnfReasonText','bnfNumber','bnfIst','bnfPaperPx','bnfPaperRupees','bnfPaperDisplayState','bnfDecisionSummary','bnfConnectionsHtml','bnfEvaluationHtml','bnfPositionActive','bnfPositionCards','bnfSettlementForm','bnfRefusalHtml','bnfBreadthLabel','bnfCloudStatusText','bnfCountSummary','renderML','bnfDecisionFreshness','renderFooter'].map(fn).join('\n'),context);
  context.renderML();
  return {context,html:elements['ml-content'].innerHTML,elements};
 }

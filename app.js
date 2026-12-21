@@ -781,6 +781,7 @@ const B507_REASON_TEXT = {
     MORNING_WRONG_SESSION: 'morning lock is from another session',
     REFERENCE_WRONG_SESSION: 'evening reference is for another session',
     REFERENCE_OUTSIDE_WINDOW: 'evening reference is stale',
+    REFERENCE_ENTERED_AFTER_OPEN: 'reference entered after market open; observation time unverified',
     REFERENCE_SESSION_INCONSISTENT: 'evening reference session inconsistent',
     FUTURE_CAPTURE: 'input time is in the future',
     NON_TRADING_SESSION: 'not a trading session',
@@ -6190,7 +6191,7 @@ function renderBnfPaperCard() {
     const waitingServer = c.last_request?.decision_id === c.decision_id && c.last_request.status === 'PENDING' && c.last_request.reason === 'AWAITING_SERVER_ADMISSION' ?
         `<div style="font-size:12px;margin-top:4px;color:#b45309">Entry requested - waiting for the server to accept it. It is not a position yet; nothing is monitored or exited until it is accepted, and it expires if the server does not accept it in time.</div>` : '';
     const lr = waitingServer || (c.last_request && c.last_request.status !== 'ADMITTED' && c.last_request.status !== 'PENDING' ?
-        `<details class="brain-detail"><summary>Previous entry request · ${e(c.last_request.status)}</summary>${e(c.last_request.decision_id)} · ${bnfIst(c.last_request.updated_ms)}<br>${e(bnfReasonText(c.last_request.reason))}</details>` : '');
+        `<details class="brain-detail"><summary>Entry request history · ${e(c.last_request.status)} · ${e(bnfIst(c.last_request.updated_ms))}</summary>${e(c.last_request.decision_id)} · ${bnfIst(c.last_request.updated_ms)}<br>${e(bnfReasonText(c.last_request.reason))}</details>` : '');
     let body;
     const displayState = bnfPaperDisplayState(c);
     el.dataset.bnfState = displayState;
@@ -6221,10 +6222,11 @@ function renderBnfPaperCard() {
             return `<tr><td>${e(r.candidate_id)} · ${e(String(r.horizon || '—'))}</td><td>${bnfPaperRupees(r.policy_session_mean_rupees)}</td><td>${bnfPaperRupees(deduction)}</td><td>${bnfPaperRupees(r.lcb_rupees)}</td><td>${refusals || 'none'}</td></tr>`;
         }).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
-            ${br ? `<div style="font-size:12px;margin-top:2px"><b>Binding reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + ' candidates' : ''})</span></div>` : ''}
+            ${br ? `<div style="font-size:12px;margin-top:2px"><b>Primary refusal reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + (br.total_evaluated != null ? '/' + e(String(br.total_evaluated)) : '') + ' candidate–horizon rows' : ''})</span></div>` : ''}
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
+            ${br?.count != null ? `<div class="brain-detail">Rows may have several refusals.${br.only_refusal_count != null ? ' Only this refusal: ' + e(String(br.only_refusal_count)) + ' rows.' : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>
-            ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><table><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></details>` : ''}`;
+            ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><div style="overflow-x:auto" role="region" aria-label="Candidate explanations" tabindex="0"><table style="min-width:600px"><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></div></details>` : ''}`;
     }
     el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${experimentalPolicy}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null)))}${bnfPaperSettingsForm()}</div>`;
 }
@@ -8263,7 +8265,7 @@ function renderTicker(snapshot = null) {
     const bnfEl = document.getElementById('tk-bnf');
     const nfEl = document.getElementById('tk-nf');
     const vixEl = document.getElementById('tk-vix');
-    if (bnfEl && l.bnfSpot) bnfEl.textContent = `BNF ${l.bnfSpot.toFixed(0)}`;
+    if (bnfEl && l.bnfSpot) bnfEl.textContent = `BNF ${l.bnfSpot.toFixed(0)} · as of ${l.date || l.session_date || ''} ${l.t || l.pollTime || 'time unavailable'}`;
     if (nfEl && l.nfSpot) nfEl.textContent = `NF ${l.nfSpot.toFixed(0)}`;
     if (vixEl && l.vix) {
         vixEl.textContent = `VIX ${l.vix.toFixed(1)}`;
@@ -10314,6 +10316,13 @@ function renderML(snapshot = null) {
         <div class="brain-detail">Historical research exports and diagnostic logs are available on Logs.</div>`;
 }
 
+function bnfDecisionFreshness(asOfMs, nowMs) {
+    if (!Number.isFinite(asOfMs) || asOfMs <= 0) return 'projection time unavailable';
+    if (asOfMs > nowMs) return 'projection time unverified (future timestamp)';
+    const minutes = Math.floor((nowMs - asOfMs) / 60000);
+    return `as of ${bnfIst(asOfMs)} · ${minutes < 1 ? '<1m' : minutes + 'm'} old`;
+}
+
 function renderFooter(snapshot = null) {
     const el = document.getElementById('footer-status');
     if (!el) return;
@@ -10325,8 +10334,12 @@ function renderFooter(snapshot = null) {
     const polls = Math.max(nativePolls, STATE.pollCount || 0);
     const c = bnfPaperCardView();
     const state = bnfPaperDisplayState(c);
-    const age = c?.as_of_ms ? Math.max(0, (Date.now() - c.as_of_ms) / 60000) : null;
-    el.textContent = `${watching} ${time} · 🧠 ${state}${age !== null && age > 6 ? ' · saved ' + Math.floor(age) + 'm ago' : ''} · Polls: ${polls}`;
+    const fresh = bnfDecisionFreshness(c?.as_of_ms, Date.now());
+    const dispatch = serviceStatus.projectionDispatch;
+    const next = dispatch?.reason === 'FORECAST_TERMINAL' && dispatch.next_slot_ms > Date.now()
+        && dispatch.checked_at_ms <= Date.now() && Date.now() - dispatch.checked_at_ms < 6 * 60000
+        ? ` · next slot ${bnfIst(dispatch.next_slot_ms)}` : '';
+    el.textContent = `${watching} Now ${time} · 🧠 ${state} · ${fresh}${next} · Polls: ${polls}`;
 }
 
 
@@ -12008,6 +12021,7 @@ function bnfCloudBadgeText(s) {
 
 function bnfReasonText(code) {
     const s = String(code || 'No detail recorded');
+    if (s.includes('AFFORDABILITY_EXCEEDS_CAPITAL')) return 'The required capital exceeds the available Paper capital.';
     if (s.includes('LCB_NOT_POSITIVE')) return 'The lower confidence bound after costs is not positive at the checked price.';
     if (s.includes('WORK_BUDGET_EXCEEDED')) return 'Pricing did not finish within the work budget. This poll cannot recommend an entry.';
     if (s.includes('MARGIN_EVIDENCE')) return 'A fresh broker margin quote is needed for this spread.';
