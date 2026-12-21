@@ -890,7 +890,7 @@ function b507FmtPct(p) {
 function b507RenderOvernightCard(model, contextOnly = false) {
     const prov = `<div class="b507-provenance" style="font-size:10px; color:var(--text-muted); margin-top:3px">` +
         `Session ${b507Esc(model.session)} · computed ${b507Esc(model.computedAt)} (${b507Esc(model.poll)}) · ` +
-        `pair ${b507Esc(model.pairRevision)} · morning lock ${b507Esc(model.morningAt)} · evening ref ${b507Esc(model.referenceAt)}</div>`;
+        `pair ${b507Esc(model.pairRevision)} · morning lock ${b507Esc(model.morningAt)} · reference entered ${b507Esc(model.referenceAt)} · source observation time unverified</div>`;
     if (model.kind === 'UNAVAILABLE' || model.kind === 'PENDING') {
         const head = model.kind === 'PENDING'
             ? (model.reason === 'WAITING_FOR_POLL' ? '⏳ Overnight comparison pending — waiting for the next poll'
@@ -8265,7 +8265,9 @@ function renderTicker(snapshot = null) {
     const bnfEl = document.getElementById('tk-bnf');
     const nfEl = document.getElementById('tk-nf');
     const vixEl = document.getElementById('tk-vix');
-    if (bnfEl && l.bnfSpot) bnfEl.textContent = `BNF ${l.bnfSpot.toFixed(0)} · as of ${l.date || l.session_date || ''} ${l.t || l.pollTime || 'time unavailable'}`;
+    if (bnfEl) bnfEl.textContent = Number.isFinite(l.bnfSpot) && l.bnfSpot > 0
+        ? `BNF ${l.bnfSpot.toFixed(0)} · poll ${l.date || l.session_date || 'date unavailable'} ${l.t || l.pollTime || 'time unavailable'}`
+        : 'BNF price unavailable';
     if (nfEl && l.nfSpot) nfEl.textContent = `NF ${l.nfSpot.toFixed(0)}`;
     if (vixEl && l.vix) {
         vixEl.textContent = `VIX ${l.vix.toFixed(1)}`;
@@ -10336,9 +10338,14 @@ function renderFooter(snapshot = null) {
     const state = bnfPaperDisplayState(c);
     const fresh = bnfDecisionFreshness(c?.as_of_ms, Date.now());
     const dispatch = serviceStatus.projectionDispatch;
-    const next = dispatch?.reason === 'FORECAST_TERMINAL' && dispatch.next_slot_ms > Date.now()
-        && dispatch.checked_at_ms <= Date.now() && Date.now() - dispatch.checked_at_ms < 6 * 60000
-        ? ` · next slot ${bnfIst(dispatch.next_slot_ms)}` : '';
+    const nowMs = Date.now();
+    const next = dispatch?.reason === 'FORECAST_TERMINAL'
+        && Number.isFinite(dispatch.next_slot_ms) && dispatch.next_slot_ms > nowMs
+        && Number.isFinite(dispatch.checked_at_ms) && dispatch.checked_at_ms <= nowMs
+        && nowMs - dispatch.checked_at_ms < 5 * 60000
+        && Number.isFinite(c?.as_of_ms) && c.as_of_ms > 0 && c.as_of_ms <= nowMs
+        && Math.floor(c.as_of_ms / 300000) === Math.floor(dispatch.checked_at_ms / 300000)
+        ? ` · current for slot · next slot ${bnfIst(dispatch.next_slot_ms)}` : '';
     el.textContent = `${watching} Now ${time} · 🧠 ${state} · ${fresh}${next} · Polls: ${polls}`;
 }
 

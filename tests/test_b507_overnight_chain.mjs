@@ -58,7 +58,8 @@ test('current: card shows the computed percentages and full provenance for the a
   assert.ok(html.includes('Dow: 46000→46300'));
   assert.ok(html.includes(`pair ${st.pair_revision}`));
   assert.ok(html.includes('Session 2026-10-15'));
-  assert.ok(html.includes('evening ref 2026-10-14 20:00 IST'));
+  assert.ok(html.includes('reference entered 2026-10-14 20:00 IST'));
+  assert.ok(html.includes('source observation time unverified'));
   assert.ok(html.includes('morning lock 2026-10-15 09:05 IST'));
   assert.ok(html.includes('computed 2026-10-15 09:30 IST (poll 09:30)'));
   assert.equal(BRAIN.ok.overnightDelta.identity.pair_revision, st.pair_revision, 'python validated the same pair');
