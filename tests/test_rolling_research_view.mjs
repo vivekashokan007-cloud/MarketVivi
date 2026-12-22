@@ -16,6 +16,8 @@ const context = {Date: SimulatedDate,
 vm.createContext(context);
 vm.runInContext(fn('bnfRollingResearchHtml'), context);
 vm.runInContext(fn('bnfMatchingEvaluationCounts'), context);
+vm.runInContext(fn('bnfWaitDiagnosticsHtml'), context);
+vm.runInContext(fn('bnfAckCardDisplayed'), context);
 vm.runInContext(source.match(/const BNF_PAPER_DIAGNOSTIC_CATEGORIES = \[[^\]]+\];/)[0], context);
 
 test('native readback renders the conditioned forecast as read-only research', () => {

@@ -3268,11 +3268,20 @@ function collectBaselineFromForm(parsedMorningInputs = null) {
 
 
 function initAudio() {
-    if (!STATE.audioCtx) {
-        STATE.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    try {
+        if (!STATE.audioCtx) {
+            const Ctor = window.AudioContext || window.webkitAudioContext;
+            if (!Ctor) return;
+            STATE.audioCtx = new Ctor();
+        }
+        // Resume if suspended (autoplay policy)
+        if (STATE.audioCtx.state === 'suspended') {
+            const res = STATE.audioCtx.resume();
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+        }
+    } catch (e) {
+        console.warn('[audio] unavailable:', e?.message || e);
     }
-    // Resume if suspended (autoplay policy)
-    if (STATE.audioCtx.state === 'suspended') STATE.audioCtx.resume();
 }
 
 function playTone(freq, startTime, duration, volume = 0.08) {
@@ -6117,11 +6126,27 @@ function bnfRollingResearchHtml(inputs) {
 function bnfPaperInputsTable(inputs) {
     if (!inputs) return '';
     const e = escapeHtml;
+    const statusLabels = {
+        NOT_REQUIRED_LONG_OPTION: 'Not required (long premium)',
+        NO_TRADE_SELECTED: 'No trade selected',
+        NOT_EVALUATED: 'Not evaluated',
+        COMPLETE_CACHE: 'Complete cache',
+        EMPTY_CACHE: 'Empty cache',
+        PARTIAL_CACHE: 'Partial cache'
+    };
     const rows = Object.keys(inputs).filter(k => k !== 'hedged_margin' || !inputs.selected_trade_margin).map(k => {
         const v = inputs[k] || {};
-        const ok = ['OK', 'NOT_REQUIRED_LONG_OPTION'].includes(v.status);
+        const ok = ['OK', 'NOT_REQUIRED_LONG_OPTION', 'COMPLETE_CACHE'].includes(v.status);
+        let extra = '';
+        if (k === 'spread_margin_coverage') {
+            const parts = [e(String(v.fresh_count ?? '—')) + ' fresh cached'];
+            if (Number.isFinite(v.spread_evaluated_count)) parts.push('of ' + e(String(v.spread_evaluated_count)) + ' spread evals');
+            if (Number.isFinite(v.pending_candidates)) parts.push(e(String(v.pending_candidates)) + ' pending');
+            parts.push('age ' + e(String(v.oldest_age_s ?? '—')) + 's');
+            extra = ' · ' + parts.join(' · ');
+        }
         return `<tr><td style="padding:1px 8px 1px 0">${e(BNF_INPUT_LABELS[k] || k)}</td>
-            <td style="color:${ok ? '#16a34a' : '#f59e0b'}">${e(String(({NOT_REQUIRED_LONG_OPTION:'Not required (long premium)', NO_TRADE_SELECTED:'No trade selected', NOT_EVALUATED:'Not evaluated', PARTIAL_CACHE:'Partial cache'}[v.status] || v.status || '—')))}${k === 'spread_margin_coverage' ? ' · ' + e(String(v.fresh_count ?? '—')) + ' fresh cached · age ' + e(String(v.oldest_age_s ?? '—')) + 's' : ''}</td></tr>`;
+            <td style="color:${ok ? '#16a34a' : '#f59e0b'}">${e(String(statusLabels[v.status] || v.status || '—'))}${extra}</td></tr>`;
     }).join('');
     return `<details style="margin-top:6px"><summary style="font-size:11px;cursor:pointer">Inputs behind this card</summary>
         <table style="font-size:11px;margin-top:4px">${rows}</table></details>`;
@@ -6195,6 +6220,7 @@ function renderBnfPaperCard() {
     let body;
     const displayState = bnfPaperDisplayState(c);
     el.dataset.bnfState = displayState;
+    const matchedCounts = bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null));
     if (displayState === 'ENTRY_REFUSED' || displayState === 'ENTRY_EXPIRED') {
         body = bnfRefusalHtml(c);
     } else if (displayState === 'ENTRY_PENDING') {
@@ -6211,24 +6237,27 @@ function renderBnfPaperCard() {
         body = bnfPaperEnterBody(c);
     } else {
         const br = c.binding_reason;
-        const why = (c.why || []).map(w => `<li>${e(bnfReasonText(w))}</li>`).join('');
+        const whyTexts = [...new Set((c.why || []).map(w => bnfReasonText(w)))];
+        const why = whyTexts.map(t => `<li>${e(t)}</li>`).join('');
         const alts = c.diagnostic_alternatives || {};
         const diagRows = BNF_PAPER_DIAGNOSTIC_CATEGORIES.map(k => {
             const r = alts[k];
             if (!r || typeof r.candidate_id !== 'string') return '';
             const deduction = Number.isFinite(r.policy_session_mean_rupees) && Number.isFinite(r.lcb_rupees)
                 ? r.policy_session_mean_rupees - r.lcb_rupees : null;
-            const refusals = Array.isArray(r.refusals) ? r.refusals.map(x => e(bnfReasonText(String(x)))).join(', ') : 'unavailable';
-            return `<tr><td>${e(r.candidate_id)} · ${e(String(r.horizon || '—'))}</td><td>${bnfPaperRupees(r.policy_session_mean_rupees)}</td><td>${bnfPaperRupees(deduction)}</td><td>${bnfPaperRupees(r.lcb_rupees)}</td><td>${refusals || 'none'}</td></tr>`;
+            const refusals = Array.isArray(r.refusals) ? [...new Set(r.refusals.map(x => bnfReasonText(String(x))))].map(t => e(t)).join(', ') : 'unavailable';
+            return `<tr><td style="padding:3px 6px 3px 0;vertical-align:top">${e(r.candidate_id)} · ${e(String(r.horizon || '—'))}</td><td style="padding:3px 6px;vertical-align:top;white-space:nowrap">${bnfPaperRupees(r.policy_session_mean_rupees)}</td><td style="padding:3px 6px;vertical-align:top;white-space:nowrap">${bnfPaperRupees(deduction)}</td><td style="padding:3px 6px;vertical-align:top;white-space:nowrap">${bnfPaperRupees(r.lcb_rupees)}</td><td style="padding:3px 0 3px 6px;vertical-align:top">${refusals || 'none'}</td></tr>`;
         }).join('');
         body = `<div style="margin-top:4px;font-weight:600">WAIT — no recommendation</div>
             ${br ? `<div style="font-size:12px;margin-top:2px"><b>Primary refusal reason:</b> ${e(br.meaning)} <span style="color:var(--text-muted)">(${e(br.code)}${br.count != null ? ' · ' + e(String(br.count)) + (br.total_evaluated != null ? '/' + e(String(br.total_evaluated)) : '') + ' candidate–horizon rows' : ''})</span></div>` : ''}
             ${c.evaluation && c.evaluation.status === 'SKIPPED_PENDING_RESTORE' ? `<div style="font-size:12px;margin-top:4px"><b>Candidates were not evaluated.</b> Recommendations are paused until your saved Paper record is read; the market inputs below are the real ones read this poll (${e(String(c.evaluation.contract_states_built))} contract states).${c.restore && c.restore.cause ? ` <span style="color:var(--text-muted)">Last read: ${e(c.restore.cause)}</span>` : ''}</div>` : ''}
             ${br?.count != null ? `<div class="brain-detail">Rows may have several refusals.${br.only_refusal_count != null ? ' Only this refusal: ' + e(String(br.only_refusal_count)) + ' rows.' : ''}</div>` : ''}
             <ul style="font-size:12px;margin:4px 0 0 16px;color:var(--text-muted)">${why || '<li>No reason recorded</li>'}</ul>
-            ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs.</p><div style="overflow-x:auto" role="region" aria-label="Candidate explanations" tabindex="0"><table style="min-width:600px"><tr><th>Candidate · horizon</th><th>Expected</th><th>Confidence deduction</th><th>Bound</th><th>Refusals</th></tr>${diagRows}</table></div></details>` : ''}`;
+            ${bnfWaitDiagnosticsHtml(matchedCounts?.wait_diagnostics)}
+            ${diagRows ? `<details class="brain-detail"><summary>Representative candidate explanations</summary><p>One retained CALL, PUT and hedge where available; not the complete menu. Amounts are model estimates after costs. <span style="color:var(--text-muted)">(Swipe table horizontally if needed.)</span></p><div style="overflow-x:auto;-webkit-overflow-scrolling:touch" role="region" aria-label="Candidate explanations" tabindex="0"><table style="width:100%;font-size:11px;border-collapse:collapse"><tr><th style="text-align:left;padding:2px 6px 2px 0">Candidate · horizon</th><th style="text-align:left;padding:2px 6px">Expected</th><th style="text-align:left;padding:2px 6px">Deduct.</th><th style="text-align:left;padding:2px 6px">Bound</th><th style="text-align:left;padding:2px 0 2px 6px">Refusals</th></tr>${diagRows}</table></div></details>` : ''}`;
     }
-    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${experimentalPolicy}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, bnfMatchingEvaluationCounts(c, readNativeJson('getBnfProjectionStatus', null)))}${bnfPaperSettingsForm()}</div>`;
+    el.innerHTML = `<div class="card" style="padding:12px;margin-bottom:10px">${head}${asOf}${experimentalPolicy}${disclosures}${body}${displayState.startsWith('ENTRY_') ? '' : lr}${(c.positions || []).some(bnfPositionActive) ? '<button class="btn-paper" onclick="switchTab(\'positions\')">Open managed positions →</button>' : ''}${actions}${bnfPaperCapitalSync(c)}${bnfPaperInputsTable(c.inputs)}${bnfV10BenchmarkHtml(c.inputs)}${bnfRollingResearchHtml(c.inputs)}${bnfEvaluationHtml(c, matchedCounts)}${bnfPaperSettingsForm()}</div>`;
+    bnfAckCardDisplayed(c, displayState);
 }
 
 function renderEvExperiment() {
@@ -12029,13 +12058,61 @@ function bnfCloudBadgeText(s) {
 function bnfReasonText(code) {
     const s = String(code || 'No detail recorded');
     if (s.includes('AFFORDABILITY_EXCEEDS_CAPITAL')) return 'The required capital exceeds the available Paper capital.';
-    if (s.includes('LCB_NOT_POSITIVE')) return 'The lower confidence bound after costs is not positive at the checked price.';
+    if (s.includes('BOOTSTRAP_LCB_NOT_POSITIVE')) return 'After costs, the bootstrap lower confidence bound is not positive.';
+    if (s.includes('LCB_NOT_POSITIVE')) return 'After costs, the lower confidence bound of the expected result is not positive.';
     if (s.includes('WORK_BUDGET_EXCEEDED')) return 'Pricing did not finish within the work budget. This poll cannot recommend an entry.';
+    if (s.includes('MARGIN_EVIDENCE_STALE_OR_NONCAUSAL')) return 'The cached broker margin quote is stale or not causal for this poll.';
+    if (s.includes('MARGIN_EVIDENCE_IDENTITY_MISMATCH')) return 'The broker margin quote does not match these exact legs and quantity.';
+    if (s.includes('MARGIN_EVIDENCE_MISSING')) return 'No fresh broker margin quote is cached for this spread.';
     if (s.includes('MARGIN_EVIDENCE')) return 'A fresh broker margin quote is needed for this spread.';
-    if (s.includes('TARGET_STOP_UNSUPPORTED')) return 'The refreshed forecast does not support this stop and target.';
+    if (s.includes('TARGET_STOP_UNSUPPORTED')) return 'The forecast paths do not support a stop and target for this structure.';
     if (s.includes('POSITION_OPEN_STOP_TARGET_AND_THESIS_MONITORED')) return 'Position open; stop, target and thesis exits are monitored.';
     if (s.startsWith('DECISION_') || s.startsWith('EXPIRED')) return 'This recommendation expired or changed before entry checks completed.';
     return s.replace(/_/g, ' ');
+}
+
+function bnfWaitDiagnosticsHtml(wd) {
+    if (!wd || typeof wd !== 'object') return '';
+    const e = escapeHtml;
+    const p = wd.economic_partitions || {};
+    const status = String(wd.status || 'UNKNOWN');
+    const accounted = wd.accounted_candidates ?? '—';
+    const expected = wd.expected_candidates ?? '—';
+    const partLabels = [
+        ['EXPECTED_RETURN_NONPOSITIVE', 'Expected ≤ ₹0'],
+        ['POSITIVE_RETURN_ABSORBED_BY_UNCERTAINTY', 'Expected > ₹0, LCB ≤ ₹0'],
+        ['POSITIVE_LOWER_BOUND', 'Positive LCB'],
+        ['EXPECTED_RETURN_UNAVAILABLE', 'Expected unavailable'],
+        ['UNCERTAINTY_BOUND_UNAVAILABLE', 'LCB unavailable']
+    ];
+    const partHtml = partLabels.filter(([k]) => p[k] != null && p[k] > 0)
+        .map(([k, label]) => `${e(label)}: <b>${e(String(p[k]))}</b>`).join(' · ');
+    const ex = wd.exclusive_refusal_counts || {};
+    const ov = wd.refusal_counts_overlap || {};
+    const topRefusals = Object.keys(ov).sort((a, b) => (ov[b] || 0) - (ov[a] || 0)).slice(0, 6)
+        .map(k => `${e(k)}: ${e(String(ov[k]))} overlap${ex[k] != null ? ' / ' + e(String(ex[k])) + ' only' : ''}`).join('<br>');
+    const sess = wd.source_session_count_histogram || {};
+    const sessText = Object.keys(sess).sort().map(k => `S=${e(k)}: ${e(String(sess[k]))}`).join(' · ');
+    return `<details class="brain-detail" style="margin-top:4px"><summary>Complete menu WAIT attribution (${e(status)} · ${e(String(accounted))}/${e(String(expected))})</summary>` +
+        `<div style="margin-top:3px">${partHtml || 'No partition counts.'}</div>` +
+        (topRefusals ? `<div style="margin-top:3px">${topRefusals}</div>` : '') +
+        (sessText ? `<div style="margin-top:3px;color:var(--text-muted)">Source-session groups (not 15/40 counters): ${sessText}</div>` : '') +
+        `</details>`;
+}
+
+function bnfAckCardDisplayed(card, displayState) {
+    try {
+        if (!card || !card.decision_id) return;
+        const key = `${card.decision_id}|${displayState || ''}|${card.as_of_ms || ''}`;
+        if (STATE.bnfCardAckKey === key) return;
+        const bridge = nativeBridge();
+        if (!bridge || typeof bridge.ackBnfCardDisplayed !== 'function') return;
+        STATE.bnfCardAckKey = key;
+        const slot = String(card.slot_key || card.slot || '');
+        const renderMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+            ? Math.round(performance.now()) : Date.now();
+        bridge.ackBnfCardDisplayed(slot, String(card.decision_id), String(displayState || ''), renderMs);
+    } catch (_) {}
 }
 
 
